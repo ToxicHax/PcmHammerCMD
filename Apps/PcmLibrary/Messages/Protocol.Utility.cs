@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.Text;
 
@@ -12,10 +13,10 @@ namespace PcmHacking
         internal Response<byte> ParseByte(Message responseMessage, byte mode, byte submode)
         {
             ResponseStatus status;
-            byte[] expected = { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, (byte)(mode | Mode.Response), submode };
+            byte[] expected = { Priority.Physical0, ToolId, TargetVPWId, (byte)(mode | Mode.Response), submode };
             if (!TryVerifyInitialBytes(responseMessage, expected, out status))
             {
-                byte[] refused = { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, Mode.NegativeResponse, mode, submode };
+                byte[] refused = { Priority.Physical0, ToolId, TargetVPWId, Mode.NegativeResponse, mode, submode };
                 if (TryVerifyInitialBytes(responseMessage, refused, out status))
                 {
                     return Response.Create(ResponseStatus.Refused, (byte)0);
@@ -41,10 +42,10 @@ namespace PcmHacking
         internal Response<UInt32> ParseUInt32(Message responseMessage, byte mode, byte submode)
         {
             ResponseStatus status;
-            byte[] expected = { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, (byte)(mode | Mode.Response), submode };
+            byte[] expected = { Priority.Physical0, ToolId, TargetVPWId, (byte)(mode | Mode.Response), submode };
             if (!TryVerifyInitialBytes(responseMessage, expected, out status))
             {
-                byte[] refused = { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, Mode.NegativeResponse, mode, submode };
+                byte[] refused = { Priority.Physical0, ToolId, TargetVPWId, Mode.NegativeResponse, mode, submode };
                 if (TryVerifyInitialBytes(responseMessage, refused, out status))
                 {
                     return Response.Create(ResponseStatus.Refused, (UInt32)0);
@@ -80,8 +81,8 @@ namespace PcmHacking
             byte[] actual = message.GetBytes();
             ResponseStatus status;
 
-            byte[] success = new byte[] { priority, DeviceId.Tool, DeviceId.Pcm, (byte)(mode + Mode.Response), };
-            if (this.TryVerifyInitialBytes(actual, success, out status))
+            byte[] success = new byte[] { priority, ToolId, TargetVPWId, (byte)(mode + Mode.Response), };
+            if (TryVerifyInitialBytes(actual, success, out status))
             {
                 if (data != null && data.Length > 0)
                 {
@@ -111,8 +112,8 @@ namespace PcmHacking
                 return Response.Create(ResponseStatus.Success, true);
             }
 
-            byte[] failure = new byte[] { priority, DeviceId.Tool, DeviceId.Pcm, Mode.NegativeResponse, mode };
-            if (this.TryVerifyInitialBytes(actual, failure, out status))
+            byte[] failure = new byte[] { priority, ToolId, TargetVPWId, Mode.NegativeResponse, mode };
+            if (TryVerifyInitialBytes(actual, failure, out status))
             {
                 return Response.Create(ResponseStatus.Refused, false);
             }
@@ -125,6 +126,11 @@ namespace PcmHacking
         /// </summary>
         private bool TryVerifyInitialBytes(Message actual, byte[] expected, out ResponseStatus status)
         {
+            if (actual == null)
+            {
+                status = ResponseStatus.Timeout;
+                return false;
+            }
             return TryVerifyInitialBytes(actual.GetBytes(), expected, out status);
         }
 
@@ -144,8 +150,15 @@ namespace PcmHacking
             {
                 if (actual[index] != expected[index])
                 {
-                    // This is how we indicate that the response contained garbage.
-                    status = ResponseStatus.UnexpectedResponse;
+                    // A negative response (0x7F at the mode byte) is the PCM definitively refusing
+                    // THIS request - e.g. a property a P05 doesn't support. The inbound filter
+                    // (MessageFilters.RepliesFrom) already guarantees only replies addressed to us from
+                    // the module we queried reach here, so there is nothing to "read past": surface it
+                    // as Error so the query fails fast instead of retrying until it times out (~15 s a
+                    // query). Any other mismatch is treated as noise to read past, as before.
+                    status = (actual.Length > 3 && actual[3] == Mode.NegativeResponse)
+                        ? ResponseStatus.Error
+                        : ResponseStatus.UnexpectedResponse;
                     return false;
                 }
             }

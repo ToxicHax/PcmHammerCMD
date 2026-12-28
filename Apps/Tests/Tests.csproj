@@ -20,6 +20,7 @@
     <NuGetPackageImportStamp>
     </NuGetPackageImportStamp>
     <TargetFrameworkProfile />
+    <TargetFrameworkProfile />
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
     <DebugSymbols>true</DebugSymbols>
@@ -39,8 +40,11 @@
     <WarningLevel>4</WarningLevel>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="DynamicExpresso.Core, Version=2.3.1.0, Culture=neutral, processorArchitecture=MSIL">
-      <HintPath>..\packages\DynamicExpresso.Core.2.3.1\lib\net461\DynamicExpresso.Core.dll</HintPath>
+    <!-- Must match the version PcmLibrary compiles against (Directory.Packages.props). An older
+         DynamicExpresso here still satisfies the compiler but fails at run time, because the
+         library calls API this assembly does not have. -->
+    <Reference Include="DynamicExpresso.Core, Version=2.19.5.0, Culture=neutral, processorArchitecture=MSIL">
+      <HintPath>..\packages\DynamicExpresso.Core.2.19.5\lib\netstandard2.0\DynamicExpresso.Core.dll</HintPath>
     </Reference>
     <Reference Include="Microsoft.CSharp" />
     <Reference Include="Microsoft.VisualStudio.TestPlatform.TestFramework, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
@@ -50,46 +54,102 @@
       <HintPath>..\packages\MSTest.TestFramework.1.1.18\lib\net45\Microsoft.VisualStudio.TestPlatform.TestFramework.Extensions.dll</HintPath>
     </Reference>
     <Reference Include="System" />
-    <Reference Include="System.Buffers, Version=4.0.3.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
-      <HintPath>..\packages\System.Buffers.4.5.1\lib\net461\System.Buffers.dll</HintPath>
+    <Reference Include="System.Buffers, Version=4.0.5.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Buffers.4.6.1\lib\net462\System.Buffers.dll</HintPath>
     </Reference>
-    <Reference Include="System.Collections.Immutable, Version=8.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
-      <HintPath>..\packages\System.Collections.Immutable.8.0.0\lib\netstandard2.0\System.Collections.Immutable.dll</HintPath>
+    <Reference Include="System.Collections.Immutable, Version=10.0.0.11, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Collections.Immutable.10.0.11\lib\net462\System.Collections.Immutable.dll</HintPath>
     </Reference>
     <Reference Include="System.Core" />
-    <Reference Include="System.Memory, Version=4.0.1.2, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
-      <HintPath>..\packages\System.Memory.4.5.5\lib\net461\System.Memory.dll</HintPath>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Memory, Version=4.0.5.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Memory.4.6.3\lib\net462\System.Memory.dll</HintPath>
     </Reference>
     <Reference Include="System.Numerics" />
-    <Reference Include="System.Numerics.Vectors, Version=4.1.4.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
-      <HintPath>..\packages\System.Numerics.Vectors.4.5.0\lib\net46\System.Numerics.Vectors.dll</HintPath>
+    <Reference Include="System.Numerics.Vectors, Version=4.1.6.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Numerics.Vectors.4.6.1\lib\net462\System.Numerics.Vectors.dll</HintPath>
     </Reference>
-    <Reference Include="System.Runtime.CompilerServices.Unsafe, Version=6.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
-      <HintPath>..\packages\System.Runtime.CompilerServices.Unsafe.6.0.0\lib\net461\System.Runtime.CompilerServices.Unsafe.dll</HintPath>
+    <Reference Include="System.Runtime.CompilerServices.Unsafe, Version=6.0.3.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Runtime.CompilerServices.Unsafe.6.1.2\lib\net462\System.Runtime.CompilerServices.Unsafe.dll</HintPath>
     </Reference>
   </ItemGroup>
   <ItemGroup>
     <Compile Include="AvtTests.cs" />
+    <Compile Include="BootLoaderWriteTests.cs" />
+    <Compile Include="BootLoaderWritePlanTests.cs" />
+    <Compile Include="BusMonitorFilterTests.cs" />
+    <Compile Include="BusFilterTests.cs" />
+    <Compile Include="SupportedPidTests.cs" />
+    <Compile Include="CanKernelBootPolicyTests.cs" />
+    <Compile Include="WriteTypePolicyTests.cs" />
+    <Compile Include="CanKernelUploadProtocolTests.cs" />
+    <Compile Include="AuxiliaryBusLoggerTests.cs" />
     <Compile Include="CanParserTests.cs" />
+    <Compile Include="E39Tests.cs" />
+    <Compile Include="E92ModuleCodecTests.cs" />
+    <Compile Include="FlashChipTests.cs" />
+    <Compile Include="GmlanTests.cs" />
+    <Compile Include="KeyAlgorithmTests.cs" />
+    <Compile Include="IsoTpCodecTests.cs" />
+    <Compile Include="LogLineBufferTests.cs" />
+    <Compile Include="IsoTpTransportTests.cs" />
     <Compile Include="LoggingTests.cs" />
     <Compile Include="MockLogger.cs" />
     <Compile Include="TestLogger.cs" />
+    <Compile Include="TransferRateMeterTests.cs" />
     <Compile Include="TestPort.cs" />
     <Compile Include="TestScenarios.cs" />
+    <Compile Include="ReplyMatchingTests.cs" />
     <Compile Include="ScanToolTests.cs" />
+    <Compile Include="SlaveLibraryArchiveTests.cs" />
     <Compile Include="MathTests.cs" />
+    <Compile Include="PackageFormatTests.cs" />
+    <Compile Include="PackageNamingTests.cs" />
+    <Compile Include="FileValidatorTests.cs" />
     <Compile Include="UtilityTests.cs" />
+    <Compile Include="AdxDocumentTests.cs" />
+    <Compile Include="LogHistoryTests.cs" />
+    <Compile Include="LoggerPackageTests.cs" />
+    <Compile Include="GaugePlacementTests.cs" />
+    <Compile Include="LatestValueFeedTests.cs" />
+    <Compile Include="UsbCanAnalyzerProtocolTests.cs" />
+    <Compile Include="DeviceSelectionTests.cs" />
+    <Compile Include="LogSessionTests.cs" />
+    <Compile Include="ParameterSourceTests.cs" />
+    <Compile Include="LogFileTests.cs" />
+    <Compile Include="DiagnosticCodeTests.cs" />
+    <Compile Include="DefaultLoggerPackageTests.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>
     <None Include="app.config" />
     <None Include="packages.config" />
   </ItemGroup>
+  <!--
+    The shipped parameter definitions, linked rather than copied, so the default dashboard can be
+    checked against the real thing: a gauge naming a parameter that does not exist draws nothing,
+    and nothing else in the build would catch the typo.
+  -->
   <ItemGroup>
-    <ProjectReference Include="..\PcmHammer\PcmHammer.csproj">
-      <Project>{a6b28831-a16f-48f3-8c48-9b02cf0b6678}</Project>
-      <Name>PcmHammer</Name>
-    </ProjectReference>
+    <Content Include="..\UI\WindowsForms\PcmLogger\Parameters.Standard.xml">
+      <Link>Parameters.Standard.xml</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\UI\WindowsForms\PcmLogger\Parameters.RAM.xml">
+      <Link>Parameters.RAM.xml</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\UI\WindowsForms\PcmLogger\Parameters.Math.xml">
+      <Link>Parameters.Math.xml</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\UI\WindowsForms\PcmLogger\Parameters.AEM.xml">
+      <Link>Parameters.AEM.xml</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\PcmLibrary\PcmLibrary.csproj">
       <Project>{0b317c5a-e078-4a96-8e7a-00601bca1429}</Project>
       <Name>PcmLibrary</Name>

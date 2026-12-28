@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -90,6 +91,11 @@ namespace PcmHacking
         Task<int> IPort.GetReceiveQueueSize()
         {
             return Task.FromResult((int)(this.BytesToReceive.Length - this.BytesToReceive.Position));
+        }
+
+        public Task ChangeBaudRate(int baudRate)
+        {
+            throw new NotImplementedException();
         }
     }
 }

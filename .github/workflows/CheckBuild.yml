@@ -1,13 +1,51 @@
 #
 # Original works by ddub07 <github.com>
-# 03/01/2023 - GampyG28 <github.com> major overhaul, renamed and updated.
-# 04/16/2023 - GampyG28 <github.com> Added Assembly Kernels and Loaders
-# 07/16/2023 - GampyG28 <github.com> Removed C Kernel builds
-# 09/05/2024 - Antus <pcmhacking.net> Update actions
+# 2023-01-03 - GampyG28 <github.com> major overhaul, renamed and updated.
+# 2023-04-16 - GampyG28 <github.com> Added Assembly Kernels and Loaders
+# 2023-07-16 - GampyG28 <github.com> Removed C Kernel builds
+# 2024-09-05 - Antus <pcmhacking.net> Update actions
+# 2025-11-09 - Antus <pcmhacking.net> Add P05
+# 2025-11-16 - Antus <pcmhacking.net> Add P11
+# 2026-04-07 - Antus <pcmhacking.net> Update dependencies
+# 2026-04-10 - Antus <pcmhacking.net> Update for WinForms + Uno Windows + Uno Android
+# 2026-06-18 - Antus <pcmhacking.net> E38 PPC Kernel, via source or binary distribution
+# 2026-08-11 - Antus <pcmhacking.net> Delete the temp kernels artifact in its own job, after
+#                                     all consumers, instead of racing them from the app jobs
+# 2026-08-21 - Antus <pcmhacking.net> Add the WPF front end
+# 2026-11-17 - Antus <pcmhacking.net> Add the Avalonia front ends (Windows, Linux, Android)
+# 2026-12-01 - Antus <pcmhacking.net> Drop Uno; pin the .NET SDK in global.json
 #
+
 name: CheckBuild
 
-on: [ pull_request, push ]
+# Push is filtered to the branches we merge INTO, plus tags; every other branch is covered by
+# pull_request. Without the filter a push to a branch with an open PR fired both events and built
+# the whole thing twice. Dropping the push run loses nothing: pull_request builds the MERGE commit
+# (the branch already merged into its base), which is the more meaningful result, while push builds
+# the branch tip in isolation.
+#
+# Note the trade-off: a branch with no PR open gets no CI. Open a draft PR to get builds from the
+# first push.
+on:
+  push:
+    branches:
+      - develop
+      - master
+      - 'Release/**'
+    tags:
+      - '**'          # release tags must keep firing - see "Publish GitHub Release" below
+  pull_request:
+
+# One run per branch/PR: a new push supersedes the build still running for the previous one, instead
+# of leaving several full builds (kernels + WinForms + WPF + Avalonia + installer) racing to finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Never cancel a release build partway through.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write   # needed to create a GitHub Release on x.x.x.x / x.x.x tags
+  actions: write
 
 jobs:
 
@@ -16,118 +54,759 @@ jobs:
 
     steps:
     - name: Checkout Code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v6
 
     - name: Update Package Repository
       run: sudo apt-get update
 
-    - name: Install GNU m68k Compiler and Make tool
-      run: sudo apt-get install -y gcc-m68k-linux-gnu make
+    - name: Install compilers and make
+      run: sudo apt-get install -y gcc-m68k-linux-gnu gcc-powerpc-linux-gnu make
 
     - name: Create temporary artifact storage
       run: mkdir TemporaryArtifactStorage
 
+    - name: Build C Kernels
+      run: |
+        cd Kernels
+        mkdir -p build
+        BUILD_STEP_START=$(date +%s)
+        verify_bin() {
+          local file="$1"
+          if [ ! -f "$file" ]; then
+            echo "ERROR: $file was not created"
+            exit 1
+          fi
+          local hash mtime
+          hash=$(sha1sum "$file" | awk '{print $1}')
+          mtime=$(stat -c %Y "$file")
+          if [ "$mtime" -ge "$BUILD_STEP_START" ]; then
+            printf "%s  sha1:%s  OK\n" "$file" "$hash"
+          else
+            echo "ERROR: $file is stale (mtime=$mtime < start=$BUILD_STEP_START)"
+            exit 1
+          fi
+        }
+        #
+        # The following loop is the one location that needs to be updated when adding a new C kernel.
+        # Add entries as: "PCM ADDRESS" - e.g. "P12 FF2000"
+        # Empty list is intentional - all targets currently use the Assembly kernel build below.
+        #
+        for p in; do
+          pcm=${p%% *}
+          address=${p##* }
+
+          echo "Building Kernel :    ${pcm}"
+          make -f makefile PREFIX=/usr/bin/m68k-linux-gnu- pcm=${pcm} address=${address}
+          verify_bin "build/Kernel-${pcm}.bin"
+          echo "    Copy-Item build/Kernel-${pcm}.bin to TemporaryArtifactStorage"
+          cp build/Kernel-${pcm}.bin ../TemporaryArtifactStorage/
+          echo "    Cleanup after Kernel-${pcm}"
+          echo
+          make -f makefile pcm=${pcm} clean
+        done
+
     - name: Build Assembly Kernels and Loaders
       run: |
         cd Kernels
+        mkdir -p build
+        BUILD_STEP_START=$(date +%s)
+        verify_bin() {
+          local file="$1"
+          if [ ! -f "$file" ]; then
+            echo "ERROR: $file was not created"
+            exit 1
+          fi
+          local hash mtime
+          hash=$(sha1sum "$file" | awk '{print $1}')
+          mtime=$(stat -c %Y "$file")
+          if [ "$mtime" -ge "$BUILD_STEP_START" ]; then
+            printf "%s  sha1:%s  OK\n" "$file" "$hash"
+          else
+            echo "ERROR: $file is stale (mtime=$mtime < start=$BUILD_STEP_START)"
+            exit 1
+          fi
+        }
         #
-        # Each group is required to have 3 elements in the following order
+        # Each group is required to have 4 elements in the following order:
         # 1: PCM Moniker (P01 (includes P59), P04, P08, etc...)
         # 2: Kernel Base Address
         # 3: Loader Base Address or NOLOADER if a loader is not used.
+        # 4: Source directory (68k-VPW-Asm for standard, 68k-VPW-Asm-P04 for P04)
         #
-        for p in "P01 FF8000 NOLOADER" "P04 FF8000 FF9890" "P04_Early FF8000 NOLOADER" "P08 FFAC00 NOLOADER" "P10 FFB800 NOLOADER" "P12 FF2000 NOLOADER" "E54 FF9100 NOLOADER" "BlackBox FFC300 NOLOADER"; do
+        for p in "P01 FF8000 NOLOADER 68k-VPW-Asm" "P04 FF8000 FF9890 68k-VPW-Asm-P04" "P04_Early FF8000 NOLOADER 68k-VPW-Asm" "P05 FFC100 NOLOADER 68k-VPW-Asm" "P08 FFABE0 NOLOADER 68k-VPW-Asm" "P10 FFB800 NOLOADER 68k-VPW-Asm" "P11 FFC000 NOLOADER 68k-VPW-Asm" "P12 FF2000 NOLOADER 68k-VPW-Asm" "E54 FF9100 NOLOADER 68k-VPW-Asm" "BlackBox FFC300 NOLOADER 68k-VPW-Asm"; do
           pcm="${p%% *}";
           p="${p#* }"
           address="${p%% *}"
           p="${p#* }"
           loader="${p%% *}"
+          p="${p#* }"
+          srcdir="${p%% *}"
 
-          echo "Building Kernel :    ${pcm}"
-          make -f makefile-assembly PREFIX=/usr/bin/m68k-linux-gnu- pcm=${pcm} address=${address}
-          echo "    Copy-Item Kernel-${pcm}.bin to TemporaryArtifactStorage"
-          cp Kernel-${pcm}.bin ../TemporaryArtifactStorage/
+          echo "Building Kernel :    ${pcm} (srcdir=${srcdir})"
+          make -f makefile-assembly PREFIX=/usr/bin/m68k-linux-gnu- pcm=${pcm} address=${address} srcdir=${srcdir}
+          verify_bin "build/Kernel-${pcm}.bin"
+          echo "    Copy-Item build/Kernel-${pcm}.bin to TemporaryArtifactStorage"
+          cp build/Kernel-${pcm}.bin ../TemporaryArtifactStorage/
           echo "    Cleanup after Kernel-${pcm}"
           echo
-          make -f makefile-assembly clean
+          make -f makefile-assembly pcm=${pcm} srcdir=${srcdir} clean
           #
           # Build the Loader if requested
           #
           if [ ${loader} != NOLOADER ]; then
-            echo "Building Loader :    ${pcm}"
-            make -f makefile-assembly PREFIX=/usr/bin/m68k-linux-gnu- pcm=${pcm} address=${loader} name=Loader
-            echo "    Copy-Item Loader-${pcm}.bin to TemporaryArtifactStorage"
-            cp Loader-${pcm}.bin ../TemporaryArtifactStorage/
+            echo "Building Loader :    ${pcm} (srcdir=${srcdir})"
+            make -f makefile-assembly PREFIX=/usr/bin/m68k-linux-gnu- pcm=${pcm} address=${loader} name=Loader srcdir=${srcdir}
+            verify_bin "build/Loader-${pcm}.bin"
+            echo "    Copy-Item build/Loader-${pcm}.bin to TemporaryArtifactStorage"
+            cp build/Loader-${pcm}.bin ../TemporaryArtifactStorage/
             echo "    Cleanup after Loader-${pcm}"
             echo
-            make -f makefile-assembly clean
+            make -f makefile-assembly pcm=${pcm} name=Loader srcdir=${srcdir} clean
           fi
         done
 
-    - name: Upload artifacts
-      uses: actions/upload-artifact@v4
+    - name: Build remaining kernels
+      run: |
+        cd Kernels
+        mkdir -p build
+        BUILD_STEP_START=$(date +%s)
+        verify_bin() {
+          local file="$1"
+          if [ ! -f "$file" ]; then
+            echo "ERROR: $file was not created"
+            exit 1
+          fi
+          local hash mtime
+          hash=$(sha1sum "$file" | awk '{print $1}')
+          mtime=$(stat -c %Y "$file")
+          if [ "$mtime" -ge "$BUILD_STEP_START" ]; then
+            printf "%s  sha1:%s  OK\n" "$file" "$hash"
+          else
+            echo "ERROR: $file is stale (mtime=$mtime < start=$BUILD_STEP_START)"
+            exit 1
+          fi
+        }
+        #
+        # Some kernels are maintained in their own source directory and build with a
+        # per-directory build script; when that source is not in this tree, the directory
+        # carries a committed binary instead. Run any build scripts present, then fall
+        # back to a committed Kernel-*.bin / Loader-*.bin / BootLib-*.bin left in a kernel
+        # directory that has no build script (a freshly built binary always wins), then
+        # stage results. 
+        #
+        for script in */ci-build.sh; do
+          [ -e "$script" ] || continue
+          echo "Building kernel(s) in $(dirname "$script")"
+          bash "$script"
+        done
+        for dir in */; do
+          dir=${dir%/}
+          [ "$dir" = build ] && continue
+          [ -f "$dir/ci-build.sh" ] && continue
+          [ -f "$dir/BuildKernel.cmd" ] && continue
+          for bin in "$dir"/Kernel-*.bin "$dir"/Loader-*.bin "$dir"/BootLib-*.bin; do
+            [ -e "$bin" ] || continue
+            base=$(basename "$bin")
+            if [ ! -f "build/$base" ]; then
+              echo "Using committed $base from $dir"
+              cp "$bin" "build/$base"
+            fi
+          done
+        done
+        for bin in build/Kernel-*.bin build/Loader-*.bin build/BootLib-*.bin; do
+          [ -e "$bin" ] || continue
+          verify_bin "$bin"
+          cp "$bin" ../TemporaryArtifactStorage/
+        done
+
+    - name: Upload kernels artifact
+      uses: actions/upload-artifact@v7
       with:
-        name: Kernels_${{github.sha}}
+        name: Temp_Kernels_${{github.sha}}
         path: TemporaryArtifactStorage
+        retention-days: 1   # a failed run keeps it for "Re-run failed jobs"; see CleanupKernelsArtifact
 
-  PCMHammer:
+  # Everything built on Linux. Currently the command-line build: the WinForms/CLI/WPF
+  # builds need Windows, so they live in the WindowsApps job, while this one only needs .NET and the
+  # kernels artifact. Publishes a self-contained, single-file binary named "pcmhammer-cli" with the
+  # kernels embedded in it, and uploads that single binary as the artifact.
+  LinuxApps:
+    name: Linux Apps
     needs: Kernels
-
-    runs-on: windows-2019
+    runs-on: ubuntu-24.04
+    env:
+      CLI_ARTIFACT_SUFFIX: ''
 
     steps:
     - name: Checkout Code
-      uses: actions/checkout@v4.1.7
+      uses: actions/checkout@v6
 
-    - name: Setup MSBuild Path
-      uses: microsoft/setup-msbuild@v2.0.0
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: |
+          10.0.x
+
+    - name: Download kernels artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: Temp_Kernels_${{github.sha}}
+        path: TemporaryArtifactStorage/Kernels
+
+    - name: Compute artifact name
+      run: |
+        # Match the WinForms/CLI naming: a version tag on a release, otherwise a UTC
+        # stamp + sanitized branch name marking it as a development test build.
+        if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+          suffix="v${GITHUB_REF_NAME}"
+        else
+          stamp=$(date -u +%Y%m%d_%H%M%S)
+          branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          branch=$(printf '%s' "$branch" | tr '/\\' '--' | tr -c 'A-Za-z0-9._-' '-')
+          [ -z "$branch" ] && branch="unknown-branch"
+          suffix="utc${stamp}_${branch}_development_test_version"
+        fi
+        echo "CLI_ARTIFACT_SUFFIX=${suffix}" >> "$GITHUB_ENV"
+
+    - name: Stage kernels for embedding
+      run: |
+        # The Linux CLI embeds the kernels into the executable at build time from
+        # Kernels/build. The kernels were produced by the Kernels job and downloaded to
+        # TemporaryArtifactStorage/Kernels, so place them where the project expects them.
+        mkdir -p Kernels/build
+        cp TemporaryArtifactStorage/Kernels/*.bin Kernels/build/
+
+    # On a release tag, stamp the version into the AssemblyInfo.cs that PcmHammerLinux.csproj
+    # links from the Windows CLI, so the binary reports "Version: x.y.z" instead of the build
+    # date. This job cannot use Build-Apps.ps1 (that drives msbuild on Windows), so it reuses
+    # the same Get-BuildVersion rules and rewrites the same attributes that script would.
+    # Note the project sets GenerateAssemblyInfo=false, so -p:Version on the publish below
+    # would have no effect - the attributes have to come from this file.
+    - name: Stamp version (release tag only)
+      if: ${{ startsWith(github.ref, 'refs/tags/') }}
+      shell: pwsh
+      run: |
+        . "Apps/build/Get-BuildVersion.ps1"
+        $info = Get-BuildVersion -Version "${{ github.ref_name }}"
+        $file = "Apps/UI/PcmHammerCLI/Properties/AssemblyInfo.cs"
+        $lines = Get-Content -LiteralPath $file
+        $sawInfo = $false
+        $out = foreach ($line in $lines) {
+          if     ($line -match '^\[assembly:\s*AssemblyVersion\(')              { "[assembly: AssemblyVersion(""$($info.Version)"")]" }
+          elseif ($line -match '^\[assembly:\s*AssemblyFileVersion\(')          { "[assembly: AssemblyFileVersion(""$($info.Version)"")]" }
+          elseif ($line -match '^\[assembly:\s*AssemblyInformationalVersion\(') { $sawInfo = $true; "[assembly: AssemblyInformationalVersion(""$($info.Display)"")]" }
+          else { $line }
+        }
+        if (-not $sawInfo) { $out = @($out) + "[assembly: AssemblyInformationalVersion(""$($info.Display)"")]" }
+        Set-Content -LiteralPath $file -Value $out -Encoding UTF8
+        Write-Host "Stamped $($info.Version) / display $($info.Display)"
+
+    - name: Publish Linux CLI (self-contained, single-file)
+      run: >
+        dotnet publish Apps/UI/PcmHammerLinux/PcmHammerLinux.csproj
+        -c Release
+        -r linux-x64
+        --self-contained true
+        -p:PublishSingleFile=true
+
+    - name: Verify the published binary reports the expected version
+      run: |
+        pub=Apps/UI/PcmHammerLinux/bin/Release/net10.0/linux-x64/publish
+        chmod +x "$pub/pcmhammer-cli"
+        line=$("$pub/pcmhammer-cli" --help | sed -n 2p)
+        echo "Version line: $line"
+        if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+          # A stamped release must not fall back to the build-date line.
+          case "$line" in
+            Version:*) ;;
+            *) echo "::error::Release build reports '$line'; expected 'Version: ...'"; exit 1 ;;
+          esac
+        fi
+
+    - name: Stage Linux CLI payload
+      run: |
+        # The kernels are embedded in the executable, so the artifact is just the single
+        # self-contained binary - no loose .bin files needed alongside it.
+        dest=TemporaryArtifactStorage/LinuxCLI
+        mkdir -p "$dest"
+        pub=Apps/UI/PcmHammerLinux/bin/Release/net10.0/linux-x64/publish
+        cp "$pub/pcmhammer-cli" "$dest/"
+        chmod +x "$dest/pcmhammer-cli"
+
+    - name: Upload Linux CLI artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: PCMHammer_Linux_CLI_${{ env.CLI_ARTIFACT_SUFFIX }}_${{ github.sha }}
+        path: TemporaryArtifactStorage/LinuxCLI
+
+    # Avalonia builds on a release tag too, carrying the tag version (see WindowsApps). The kernels
+    # staged above are embedded in the flasher.
+    - name: Publish Avalonia Linux (self-contained, single-file)
+      shell: pwsh
+      run: |
+        $versionArgs = @()
+        if ("${{ startsWith(github.ref, 'refs/tags/') }}" -eq "true") {
+          . "Apps/build/Get-BuildVersion.ps1"
+          $versionArgs = Get-VersionProperties (Get-BuildVersion -Version "${{ github.ref_name }}")
+        }
+        foreach ($p in 'PCMHammerAvalonia.Linux', 'PCMLoggerAvalonia.Desktop') {
+          dotnet publish "Apps/UI/Avalonia/$p/$p.csproj" -c Release -r linux-x64 @versionArgs
+          if ($LASTEXITCODE -ne 0) { throw "$p publish failed." }
+        }
+
+    - name: Stage Avalonia Linux payload
+      run: |
+        dest=TemporaryArtifactStorage/AvaloniaLinux
+        mkdir -p "$dest"
+        for p in PCMHammerAvalonia.Linux PCMLoggerAvalonia.Desktop; do
+          pub=Apps/UI/Avalonia/$p/bin/Release/net10.0/linux-x64/publish
+          [ -f "$pub/$p" ] || { echo "::error::Avalonia output not found at $pub/$p"; exit 1; }
+          cp "$pub"/* "$dest/"
+          chmod +x "$dest/$p"
+        done
+
+    - name: Upload Avalonia Linux artifact (experimental)
+      uses: actions/upload-artifact@v7
+      with:
+        name: PCMHammer_Avalonia_Linux_experimental_${{ env.CLI_ARTIFACT_SUFFIX }}_${{ github.sha }}
+        path: TemporaryArtifactStorage/AvaloniaLinux
+
+    # On a release tag, attach the binary to the GitHub Release so it is a public download
+    # rather than a login-only workflow artifact. The WindowsApps job publishes the same
+    # release with the Windows assets; whichever job gets there first creates it and the
+    # other uploads into it, so this is written to tolerate either order.
+    - name: Publish Linux CLI to GitHub Release
+      if: ${{ startsWith(github.ref, 'refs/tags/') }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        set -euo pipefail
+        dist=dist
+        mkdir -p "$dist"
+        asset="$dist/PCMHammer_Linux_CLI_v${TAG}.tar.gz"
+        # tar (unlike the zip format actions/upload-artifact produces) preserves the
+        # executable bit, so a user extracting this does not need to chmod it first.
+        # Built from inside the staging dir so the archive root is just the binary.
+        tar -czf "$asset" -C TemporaryArtifactStorage/LinuxCLI pcmhammer-cli
+        echo "Built asset: $asset"
+
+        if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          gh release upload "$TAG" "$asset" --clobber --repo "$GITHUB_REPOSITORY"
+        else
+          # Create it; if the WindowsApps job created it in between, fall back to uploading.
+          gh release create "$TAG" "$asset" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PCM Hammer $TAG" \
+            --generate-notes \
+          || gh release upload "$TAG" "$asset" --clobber --repo "$GITHUB_REPOSITORY"
+        fi
+
+  # Everything built on Windows: the WinForms apps, the Windows CLI, the installer/portable
+  # packages, and the experimental WPF and Avalonia targets.
+  WindowsApps:
+    name: Windows Apps
+    needs: Kernels
+    runs-on: windows-2025-vs2026
+
+    env:
+      # Declared here so the linter knows these variables are valid; the empty
+      # defaults are never used - the "Read app versions" step overwrites them
+      # at runtime via $GITHUB_ENV before the upload steps reference them.
+      WINFORMS_ARTIFACT_SUFFIX: ''
+      WPF_ARTIFACT_SUFFIX: ''
+      AVALONIA_ARTIFACT_SUFFIX: ''
+      CLI_ARTIFACT_SUFFIX: ''
+      PACKAGE_TOKEN: ''
+
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v6
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: |
+          10.0.x
+
+    - name: Setup Java (Android toolchain)
+      uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '17'
 
     - name: Setup NuGet
-      uses: NuGet/setup-nuget@v2.0.0
+      uses: NuGet/setup-nuget@v4
 
-    - name: Restore NuGet Packages
+    - name: Download kernels artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: Temp_Kernels_${{github.sha}}
+        path: TemporaryArtifactStorage/Kernels
+
+    # Installs the Android workload the Avalonia Android heads need.
+    - name: Restore workloads
+      run: dotnet workload restore Apps/PcmApps.sln
+
+    - name: Restore NuGet packages
       run: nuget restore Apps/PcmApps.sln
 
-    - name: Download Kernels artifact
-      uses: actions/download-artifact@v4.1.8
-      with:
-        name: Kernels_${{github.sha}}
-        path: TemporaryArtifactStorage
+    - name: Restore solution dependencies (dotnet restore)
+      run: dotnet restore Apps/PcmApps.sln
 
-    - name: Remove Stale Kernels artifact
-      uses: geekyeggo/delete-artifact@v5.1.0
-      with:
-        name: Kernels_${{github.sha}}
-
-    - name: Build Applications
-      run: msbuild Apps/PcmApps.sln
-
-    - name: Add PCM Hammer to temporary artifact storage
+    - name: Ensure .NET Framework 4.8 targeting pack
+      shell: pwsh
       run: |
-        Copy-Item -Path "Apps/PcmHammer/bin/Debug/PcmHammer.*" -Destination TemporaryArtifactStorage
-        Copy-Item -Path "Apps/PcmHammer/bin/Debug/*.dll" -Destination TemporaryArtifactStorage
-        Copy-Item -Path "Apps/PcmHammer/bin/Debug/*.pdb" -Destination TemporaryArtifactStorage
+        # The apps target .NET Framework 4.8, so the build needs the v4.8 reference assemblies.
+        # windows-latest ships them today; install the 4.8 Developer Pack only if a future runner
+        # image drops them, so the build keeps working if the environment changes.
+        $refDll = Join-Path ${env:ProgramFiles(x86)} 'Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8\mscorlib.dll'
+        if (Test-Path $refDll) {
+          Write-Host "net48 targeting pack present: $refDll"
+        } else {
+          Write-Host "net48 targeting pack not found; installing the .NET Framework 4.8 Developer Pack."
+          $installer = Join-Path $env:RUNNER_TEMP 'ndp48-devpack-enu.exe'
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/?linkid=2088517' -OutFile $installer
+          $proc = Start-Process -FilePath $installer -ArgumentList '/quiet','/norestart' -PassThru -Wait
+          # 0 = installed, 3010 = installed but a reboot is pending (fine for this build).
+          if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            throw "4.8 Developer Pack install failed with exit code $($proc.ExitCode)."
+          }
+          if (-not (Test-Path $refDll)) {
+            throw "net48 reference assemblies still missing after installing the Developer Pack."
+          }
+          Write-Host "Installed .NET Framework 4.8 Developer Pack."
+        }
 
-    - name: Add PCM Logger to temporary artifact storage
+    - name: Determine build configuration and version
+      shell: pwsh
       run: |
-        Copy-Item -Path "Apps/PcmLogger/bin/Debug/PcmLogger.*" -Destination TemporaryArtifactStorage
-        Copy-Item -Path "Apps/PcmLogger/bin/Debug/*.dll" -Destination TemporaryArtifactStorage
-        Copy-Item -Path "Apps/PcmLogger/bin/Debug/*.pdb" -Destination TemporaryArtifactStorage
-        Copy-Item -Path "Apps/PcmLogger/*.LogProfile" -Destination TemporaryArtifactStorage
-        Copy-Item -Path "Apps/PcmLogger/Parameters.*.xml" -Destination TemporaryArtifactStorage
+        # A tag push (refs/tags/*) is a release: build Release, and name everything
+        # after the tag (e.g. 2.0.0 or 2.0.0.1). Any other push/PR is a development
+        # build: Debug, with a UTC date-stamped name. The binaries themselves carry
+        # the version committed into AssemblyInfo by Release.ps1 (CI does not stamp).
+        $isReleaseTag = "${{ startsWith(github.ref, 'refs/tags/') }}" -eq "true"
+        $tag   = "${{ github.ref_name }}"
+        $stamp = [DateTime]::UtcNow.ToString("yyyyMMdd_HHmmss")
+        if ($isReleaseTag) {
+          $config = "Release"; $token = $tag; $appVersion = $tag
+        } else {
+          $config = "Debug";   $token = $stamp; $appVersion = "0.0.0"
+        }
+        "IS_RELEASE_TAG=$isReleaseTag"    | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "RELEASE_TAG=$tag"                | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "BUILD_CONFIG=$config"            | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "PACKAGE_TOKEN=$token"            | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "PACKAGE_APP_VERSION=$appVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        Write-Host "Release tag: $isReleaseTag  config: $config  token: $token"
 
-    - name: Add VPW Explorer to temporary artifact storage
+    # Build the WinForms apps + CLI with msbuild (via Build-Apps.ps1) and stage them into
+    # dist\staging. msbuild is required so Costura embeds the full transitive dependency closure
+    # into each single exe; dotnet build does not flow transitive package deps for these legacy
+    # (non-SDK) projects, which would produce runtime-incomplete single exes. Build-Apps also
+    # copies the kernels next to PcmHammer and the logger profiles/parameters next to PcmLogger.
+    - name: Build and stage WinForms apps + CLI
+      shell: pwsh
       run: |
-        Copy-Item -Path "Apps/VpwExplorer/bin/Debug/VpwExplorer.*" -Destination TemporaryArtifactStorage
-        Copy-Item -Path "Apps/VpwExplorer/bin/Debug/*.dll" -Destination TemporaryArtifactStorage
-        Copy-Item -Path "Apps/VpwExplorer/bin/Debug/*.pdb" -Destination TemporaryArtifactStorage
+        # Build-Apps reads the kernels from Kernels\build; the CI kernels artifact was
+        # downloaded to TemporaryArtifactStorage\Kernels, so place them where it expects.
+        New-Item -ItemType Directory -Force -Path Kernels/build | Out-Null
+        Copy-Item -Path "TemporaryArtifactStorage/Kernels/*.bin" -Destination "Kernels/build" -Force
+        # Release tag -> stamp the tag version into the binaries; dev push -> date-stamped build.
+        $versionArgs = @()
+        if ($env:IS_RELEASE_TAG -eq 'True') { $versionArgs += @('-Version', $env:RELEASE_TAG) }
+        & "Apps/build/Build-Apps.ps1" -Configuration $env:BUILD_CONFIG @versionArgs
 
-    - name: Is it all there ??
-      run: ls -l TemporaryArtifactStorage/
+    # The WPF front end is experimental and dev-only: skipped
+    # entirely on a release tag so it cannot be attached to (or block) the release, and
+    # published only as an experimental workflow artifact on normal pushes/PRs. The same
+    # gate is applied to every WPF build/stage/upload step below.
+    #
+    # Published self-contained and single-file, like the Linux CLI: the artifact is one .exe
+    # that needs no .NET install, with the kernels embedded in it (see PCMHammer.csproj), so
+    # there are no loose .bin files to keep beside it. win-x86 because the app must be 32-bit
+    # to load 32-bit J2534 driver DLLs. dotnet publish is enough here (unlike the WinForms
+    # apps, which need msbuild for Costura) because this is an SDK-style project.
+    - name: Publish WPF Windows (self-contained, single-file)
+      if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      shell: pwsh
+      run: |
+        # The csproj embeds whatever is in Kernels\build; the CI kernels artifact was
+        # downloaded to TemporaryArtifactStorage\Kernels, so place them where it expects.
+        # (The WinForms step above does the same - repeated here so this step does not
+        # silently depend on that one having run first and produced an embeddable set.)
+        New-Item -ItemType Directory -Force -Path Kernels/build | Out-Null
+        Copy-Item -Path "TemporaryArtifactStorage/Kernels/*.bin" -Destination "Kernels/build" -Force
+        dotnet publish Apps/UI/WPF/PCMHammer/PCMHammer.csproj -c Release -r win-x86
 
-    - name: Upload artifacts
-      uses: actions/upload-artifact@v4.4.0
+    # Avalonia is where the front ends are heading, so unlike WPF it also builds on a
+    # release tag, carrying the tag version. win-x86 for the same 32-bit J2534 reason as WPF.
+    # The APKs are signed with the project's key, so each build installs over the last one. Without
+    # it each run would sign with a new throwaway debug key, and Android refuses to update an app
+    # signed with a different key. Pull requests from forks are not given secrets, so they still
+    # get a debug key.
+    - name: Publish Avalonia Windows + Android
+      shell: pwsh
+      env:
+        ANDROID_SIGNING_KEYSTORE: ${{ secrets.ANDROID_SIGNING_KEYSTORE }}
+        ANDROID_SIGNING_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
+      run: |
+        New-Item -ItemType Directory -Force -Path Kernels/build | Out-Null
+        Copy-Item -Path "TemporaryArtifactStorage/Kernels/*.bin" -Destination "Kernels/build" -Force
+        if (!(Get-ChildItem "Kernels/build/*.bin")) { throw "No kernels in Kernels/build to embed." }
+        $versionArgs = @()
+        if ($env:IS_RELEASE_TAG -eq 'True') {
+          . "Apps/build/Get-BuildVersion.ps1"
+          $versionArgs = Get-VersionProperties (Get-BuildVersion -Version $env:RELEASE_TAG)
+        }
+        foreach ($p in 'PCMHammerAvalonia.Desktop', 'PCMLoggerAvalonia.Desktop') {
+          dotnet publish "Apps/UI/Avalonia/$p/$p.csproj" -c Release -r win-x86 @versionArgs
+          if ($LASTEXITCODE -ne 0) { throw "$p publish failed." }
+        }
+        $signArgs = @()
+        $keystore = Join-Path $env:RUNNER_TEMP 'pcmhammer.keystore'
+        if ($env:ANDROID_SIGNING_KEYSTORE -and $env:ANDROID_SIGNING_PASSWORD) {
+          [IO.File]::WriteAllBytes($keystore, [Convert]::FromBase64String($env:ANDROID_SIGNING_KEYSTORE))
+          # "env:" makes the build read the password from the variable, so it is not on the command line.
+          $signArgs = @('-p:AndroidKeyStore=true', "-p:AndroidSigningKeyStore=$keystore",
+            '-p:AndroidSigningKeyAlias=pcmhammer',
+            '-p:AndroidSigningStorePass=env:ANDROID_SIGNING_PASSWORD',
+            '-p:AndroidSigningKeyPass=env:ANDROID_SIGNING_PASSWORD')
+        } else {
+          Write-Host "::warning::No Android signing key; the APKs are signed with a throwaway debug key and will not install over another build."
+        }
+        # arm64 only: phones are arm64, and every other CPU type adds a full copy of the app to the
+        # APK. The .NET default adds x64, which only emulators and Intel Chromebooks use.
+        try {
+          foreach ($p in 'PCMHammerAvalonia.Android', 'PCMLoggerAvalonia.Android') {
+            dotnet publish "Apps/UI/Avalonia/$p/$p.csproj" -c Release -r android-arm64 @versionArgs @signArgs
+            if ($LASTEXITCODE -ne 0) { throw "$p publish failed." }
+          }
+        } finally {
+          Remove-Item $keystore -Force -ErrorAction SilentlyContinue
+        }
+
+    - name: Compute artifact names
+      shell: pwsh
+      run: |
+        # WinForms + CLI artifacts are named after the git tag on a release (e.g. v2.0.0);
+        # development builds use a UTC stamp + branch name. The WPF (experimental)
+        # artifact takes its version from its own csproj (set by Release.ps1).
+        [xml]$wpf = Get-Content "Apps/UI/WPF/PCMHammer/PCMHammer.csproj"
+        $wpfVersion = ($wpf.Project.PropertyGroup | Where-Object { $_.Version } | Select-Object -First 1).Version
+
+        $isReleaseTag = ($env:IS_RELEASE_TAG -eq "True")
+        $timestampUtc = [DateTime]::UtcNow.ToString("yyyyMMdd_HHmmss")
+        $wpfLooksUnversioned = ($wpfVersion -eq "0.0.0.0")
+        $branchNameRaw = if ([string]::IsNullOrWhiteSpace($env:GITHUB_HEAD_REF)) { $env:GITHUB_REF_NAME } else { $env:GITHUB_HEAD_REF }
+        $branchNameSafe = $branchNameRaw -replace '[\\/]', '-'
+        $branchNameSafe = $branchNameSafe -replace '[^A-Za-z0-9._-]', '-'
+        if ([string]::IsNullOrWhiteSpace($branchNameSafe)) { $branchNameSafe = "unknown-branch" }
+        $devSuffix = "utc$timestampUtc" + "_" + $branchNameSafe + "_development_test_version"
+
+        if ($isReleaseTag) {
+          $winFormsArtifactSuffix = "v$env:RELEASE_TAG"
+        } else {
+          $winFormsArtifactSuffix = $devSuffix
+        }
+
+        if ($isReleaseTag -and -not $wpfLooksUnversioned -and -not [string]::IsNullOrWhiteSpace($wpfVersion)) {
+          $wpfArtifactSuffix = "v$wpfVersion"
+        } else {
+          $wpfArtifactSuffix = $devSuffix
+        }
+
+        # CLI shares the same version as WinForms since they are built from the same codebase.
+        $cliArtifactSuffix = $winFormsArtifactSuffix
+        # Avalonia is stamped from the tag on a release, so it is named after the tag too.
+        $avaloniaArtifactSuffix = $winFormsArtifactSuffix
+
+        "WINFORMS_ARTIFACT_SUFFIX=$winFormsArtifactSuffix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "WPF_ARTIFACT_SUFFIX=$wpfArtifactSuffix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "AVALONIA_ARTIFACT_SUFFIX=$avaloniaArtifactSuffix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "CLI_ARTIFACT_SUFFIX=$cliArtifactSuffix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+    - name: Stage WPF Windows artifact payload
+      if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      shell: pwsh
+      run: |
+        # The kernels are embedded in the executable, so the artifact is just the single
+        # self-contained exe - no loose .bin files needed alongside it. PCMHammer.dll.config
+        # carries the Settings defaults and is copied too; it is tiny and harmless.
+        $pub = "Apps/UI/WPF/PCMHammer/bin/Release/net10.0-windows/win-x86/publish"
+        if (!(Test-Path "$pub/PCMHammer.exe")) {
+          throw "WPF single-file output not found at $pub/PCMHammer.exe"
+        }
+
+        New-Item -ItemType Directory -Force -Path TemporaryArtifactStorage/WPF | Out-Null
+        Copy-Item -Path "$pub/*" -Destination "TemporaryArtifactStorage/WPF" -Recurse -Force
+
+        # A single-file build that quietly lost its embedded kernels would look fine here and
+        # only fail against a vehicle, so fail the build instead.
+        $exeSizeMb = [math]::Round((Get-Item "$pub/PCMHammer.exe").Length / 1MB, 1)
+        Write-Host "WPF single-file exe: $exeSizeMb MB"
+        if ($exeSizeMb -lt 40) {
+          throw "WPF exe is only $exeSizeMb MB - expected ~59 MB self-contained; the bundle looks incomplete."
+        }
+
+    - name: Stage Avalonia artifact payloads
+      shell: pwsh
+      run: |
+        $win = "TemporaryArtifactStorage/AvaloniaWindows"
+        New-Item -ItemType Directory -Force -Path $win | Out-Null
+        foreach ($p in 'PCMHammerAvalonia.Desktop', 'PCMLoggerAvalonia.Desktop') {
+          $pub = "Apps/UI/Avalonia/$p/bin/Release/net10.0/win-x86/publish"
+          if (!(Test-Path "$pub/$p.exe")) { throw "Avalonia single-file output not found at $pub/$p.exe" }
+          # SkiaSharp and HarfBuzz ship native .pdbs that land beside the exe.
+          Copy-Item -Path "$pub/*" -Destination $win -Exclude *.pdb -Force
+        }
+
+        $android = "TemporaryArtifactStorage/AvaloniaAndroid"
+        New-Item -ItemType Directory -Force -Path $android | Out-Null
+        # Only the signed APK: the publish also leaves an unsigned one, which will not install.
+        foreach ($p in 'PCMHammerAvalonia.Android', 'PCMLoggerAvalonia.Android') {
+          $signed = Get-ChildItem "Apps/UI/Avalonia/$p/bin/Release/net10.0-android/android-arm64/publish/*-Signed.apk"
+          if (!$signed) { throw "No signed APK found for $p." }
+          Copy-Item -Path $signed.FullName -Destination $android -Force
+        }
+
+        # The flasher copies its kernels out of the APK's asset root at startup.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $apk = Get-Item "$android/net.pcmhacking.pcmhammeravalonia-Signed.apk"
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($apk.FullName)
+        try {
+          if (!($zip.Entries | Where-Object { $_.FullName -like 'assets/Kernel-*.bin' })) {
+            throw "APK '$($apk.Name)' does not contain kernel assets."
+          }
+        } finally {
+          $zip.Dispose()
+        }
+
+    # --- Package the WinForms apps into the installer + portable, in this same job, so
+    #     no redundant intermediate (raw WinForms/CLI) artifacts are published.
+    #     PACKAGE_TOKEN / PACKAGE_APP_VERSION are set by the
+    #     "Determine build configuration and version" step above. ---
+    - name: Install Inno Setup
+      shell: pwsh
+      run: choco install innosetup --no-progress -y
+
+    - name: Build installer + portable
+      shell: pwsh
+      run: |
+        $staging = (Resolve-Path "dist/staging").Path   # produced by Build-Apps.ps1; has WinForms\ and CLI\
+        $dist = Join-Path (Get-Location).Path "dist"
+        & "Apps/installer/build-installer.ps1" `
+          -StagingRoot $staging -Version $env:PACKAGE_APP_VERSION `
+          -SetupName "PCMHammer_$($env:PACKAGE_TOKEN)_Setup" -OutputDir $dist
+        & "Apps/build/Build-Portable.ps1" `
+          -StagingRoot $staging -OutputName "PCMHammer_$($env:PACKAGE_TOKEN)_Portable" -OutputDir $dist
+
+    # GitHub lists run artifacts alphabetically: Avalonia_Android, Avalonia_Linux (from the
+    # LinuxApps job), Avalonia_Windows, Linux_CLI (LinuxApps), then Portable, Setup, WPF_Windows.
+    - name: Upload installer artifact
+      uses: actions/upload-artifact@v7
       with:
-        name: PCMHacks_${{github.sha}}
-        path: TemporaryArtifactStorage
+        name: PCMHammer_Setup_${{ env.WINFORMS_ARTIFACT_SUFFIX }}_${{ github.sha }}
+        path: dist/PCMHammer_*_Setup.exe
 
+    # Upload the unzipped portable tree (the folder, not the .zip). upload-artifact always
+    # zips its input, so handing it the pre-made .zip would produce a zip-inside-a-zip;
+    # handing it the folder yields a single wrapping zip whose root is PCMHammer\ (the same
+    # way the Setup artifact is a single zip around the .exe). The .zip Build-Portable also
+    # produced is reserved for the GitHub Release asset below.
+    - name: Upload portable artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: PCMHammer_Portable_${{ env.WINFORMS_ARTIFACT_SUFFIX }}_${{ github.sha }}
+        path: dist/PCMHammer_${{ env.PACKAGE_TOKEN }}_Portable
+
+    - name: Upload WPF Windows artifact (experimental)
+      if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: PCMHammer_WPF_Windows_experimental_${{ env.WPF_ARTIFACT_SUFFIX }}_${{ github.sha }}
+        path: TemporaryArtifactStorage/WPF
+
+    - name: Upload Avalonia Android artifact (experimental)
+      uses: actions/upload-artifact@v7
+      with:
+        name: PCMHammer_Avalonia_Android_experimental_${{ env.AVALONIA_ARTIFACT_SUFFIX }}_${{ github.sha }}
+        path: TemporaryArtifactStorage/AvaloniaAndroid
+
+    - name: Upload Avalonia Windows artifact (experimental)
+      uses: actions/upload-artifact@v7
+      with:
+        name: PCMHammer_Avalonia_Windows_experimental_${{ env.AVALONIA_ARTIFACT_SUFFIX }}_${{ github.sha }}
+        path: TemporaryArtifactStorage/AvaloniaWindows
+
+    # On an x.x.x / x.x.x.x tag push, publish a GitHub Release and attach the WinForms
+    # installer + portable zip (the public, supported downloads). The WPF and Avalonia targets
+    # are experimental and are intentionally NOT attached - they remain only as workflow
+    # run-artifacts above. Re-running on an existing tag updates the assets in place.
+    - name: Publish GitHub Release
+      if: ${{ startsWith(github.ref, 'refs/tags/') }}
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $assets = Get-ChildItem dist -File |
+          Where-Object { $_.Name -match 'PCMHammer_.*_(Setup\.exe|Portable\.zip)$' } |
+          ForEach-Object { $_.FullName }
+        if (-not $assets) { throw "No release assets (Setup.exe / Portable.zip) found in dist/" }
+        Write-Host "Releasing tag '$env:RELEASE_TAG' with assets:"
+        $assets | ForEach-Object { Write-Host "  $_" }
+
+        gh release view "$env:RELEASE_TAG" --repo $env:GITHUB_REPOSITORY 1>$null 2>$null
+        if ($LASTEXITCODE -eq 0) {
+          Write-Host "Release exists - uploading/replacing assets."
+          gh release upload "$env:RELEASE_TAG" $assets --clobber --repo $env:GITHUB_REPOSITORY
+        } else {
+          Write-Host "Creating new release."
+          gh release create "$env:RELEASE_TAG" $assets `
+            --repo $env:GITHUB_REPOSITORY `
+            --title "PCM Hammer $env:RELEASE_TAG" `
+            --generate-notes
+        }
+        if ($LASTEXITCODE -ne 0) { throw "gh release step failed (exit $LASTEXITCODE)" }
+
+  # Temp_Kernels_<sha> is an intermediate handoff from the Kernels job, consumed by every
+  # job that needs the kernels; it is not something anyone should download from the run
+  # summary, so it is deleted once it is no longer needed. That deletion lives here, in a
+  # job gated on ALL of its consumers, rather than inside a consumer: the consumers run in
+  # parallel, so a consumer that deleted the shared artifact would race the others and
+  # intermittently break whichever one had not downloaded it yet.
+  #
+  # Any future job that downloads Temp_Kernels_<sha> must be added to "needs" below.
+  #
+  # success() only: when a consumer fails or is cancelled the artifact is kept, so "Re-run
+  # failed jobs" can still download it (deleting it here made that re-run fail every time).
+  # It expires after a day on its own (retention-days on the upload).
+  # This job deliberately does not fail the run - a leftover temp artifact expires on its
+  # own and is not worth turning a good build red over.
+  CleanupKernelsArtifact:
+    needs: [ Kernels, LinuxApps, WindowsApps ]
+    if: success()
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Remove temporary kernels artifact
+      continue-on-error: true
+      uses: actions/github-script@v8
+      with:
+        script: |
+          const owner = context.repo.owner;
+          const repo = context.repo.repo;
+          const run_id = context.runId;
+          const targetName = `Temp_Kernels_${context.sha}`;
+          const artifacts = await github.paginate(
+            github.rest.actions.listWorkflowRunArtifacts,
+            { owner, repo, run_id, per_page: 100 }
+          );
+          const matches = artifacts.filter(a => a.name === targetName);
+          if (matches.length === 0) {
+            core.info(`No artifact named ${targetName} to delete.`);
+          }
+          for (const artifact of matches) {
+            core.info(`Deleting temporary artifact ${artifact.name} (${artifact.id})`);
+            await github.rest.actions.deleteArtifact({ owner, repo, artifact_id: artifact.id });
+          }

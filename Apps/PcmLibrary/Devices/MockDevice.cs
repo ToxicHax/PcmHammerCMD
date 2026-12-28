@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -43,6 +44,10 @@ namespace PcmHacking
         /// </summary>
         public override Task<bool> Initialize()
         {
+            // Without these the 100-byte base defaults apply, which chunks mock transfers far more
+            // finely than any real device would. 1 KiB plus header overhead is representative.
+            this.MaxSendSize = 1024 + 12;
+            this.MaxReceiveSize = 1024 + 12;
             return Task.FromResult(true);
         }
 
@@ -63,7 +68,10 @@ namespace PcmHacking
 
             StringBuilder builder = new StringBuilder();
             this.Logger.AddDebugMessage("Sending message " + message.GetBytes().ToHex());
-            this.port.Send(message.GetBytes());
+            if (this.port is MockPort)
+            {
+                this.port.Send(message.GetBytes());
+            }
             return Task.FromResult(true);
         }
 
@@ -77,12 +85,15 @@ namespace PcmHacking
 
             //List<byte> incoming = new List<byte>(5000);
             byte[] incoming = new byte[5000];
-            int count = await this.port.Receive(incoming, 0, incoming.Length);
-            if(count > 0)
+            if (this.port is MockPort)
             {
-                byte[] sized = new byte[count];
-                Buffer.BlockCopy(incoming, 0, sized, 0, count);
-                base.Enqueue(new Message(sized));
+                int count = await this.port.Receive(incoming, 0, incoming.Length);
+                if (count > 0)
+                {
+                    byte[] sized = new byte[count];
+                    Buffer.BlockCopy(incoming, 0, sized, 0, count);
+                    base.Enqueue(new Message(sized));
+                }
             }
 
             return;
@@ -94,11 +105,11 @@ namespace PcmHacking
         /// <remarks>
         /// The caller must also tell the PCM to switch speeds
         /// </remarks>
-        protected override Task<bool> SetVpwSpeedInternal(VpwSpeed newSpeed)
+        protected override Task<bool> SetVPWSpeedInternal(VPWSpeed newSpeed)
         {
             Thread.Sleep(100);
 
-            if (newSpeed == VpwSpeed.Standard)
+            if (newSpeed == VPWSpeed.Standard)
             {
                 this.Logger.AddDebugMessage("Setting VPW 1X");
             }
@@ -115,7 +126,25 @@ namespace PcmHacking
         /// </summary>
         public override void ClearMessageBuffer()
         {
-            this.port.DiscardBuffers();
+            if (this.port is MockPort)
+            {
+                this.port.DiscardBuffers();
+            }
+        }
+
+        public override Task<byte?> ReadBroadcastState(byte command)
+        {
+            return Task.FromResult<byte?>(null);
+        }
+
+        public override string GetDeviceType()
+        {
+            return "Mock device";
+        }
+
+        public async override Task<bool> CheckDeviceConnection()
+        {
+            return true;
         }
     }
 }

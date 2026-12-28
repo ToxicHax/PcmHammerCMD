@@ -1,4 +1,5 @@
-﻿//#define FAST_LOGGING
+﻿// SPDX-License-Identifier: GPL-3.0-only
+//#define FAST_LOGGING
 
 using System;
 using System.Collections.Generic;
@@ -25,13 +26,13 @@ namespace PcmHacking
 
         public RawLogData(byte dpid, byte[] payload)
         {
-            this.Dpid = dpid;
-            this.Payload = payload;
+            Dpid = dpid;
+            Payload = payload;
         }
 
         public override string ToString()
         {
-            return Utility.ToHex(this.Payload);
+            return Utility.ToHex(Payload);
         }
     }
 
@@ -44,7 +45,7 @@ namespace PcmHacking
 
         public DpidCollection(byte[] dpids)
         {
-            this.Dpids = dpids;
+            Dpids = dpids;
         }
     }
 
@@ -55,24 +56,25 @@ namespace PcmHacking
         /// </summary>
         public Message ConfigureDynamicData(byte dpid, DefineBy defineBy, int offset, int size, UInt32 id)
         {
+            // bits: ddooosss
             int combined = (((int)defineBy) << 6) | (offset << 3) | size;
             byte byte1, byte2, byte3;
 
             switch (defineBy)
             {
-                case DefineBy.Offset:
+                case DefineBy.Offset: // 0
                     byte1 = (byte)id;
                     byte2 = 0xFF;
                     byte3 = 0xFF;
                     break;
 
-                case DefineBy.Pid:
+                case DefineBy.Pid: // 1
                     byte1 = (byte)(id >> 8);
                     byte2 = (byte)id;
                     byte3 = 0xFF;
                     break;
 
-                case DefineBy.Address:
+                case DefineBy.Address: // 2
                     byte1 = (byte)(id >> 16);
                     byte2 = (byte)(id >> 8);
                     byte3 = (byte)id;
@@ -85,8 +87,8 @@ namespace PcmHacking
             byte[] payload = new byte[]
             {
                 Priority.Physical0,
-                DeviceId.Pcm,
-                DeviceId.Tool,
+                TargetVPWId,
+                ToolId,
                 Mode.ConfigureDynamicData,
                 dpid,
                 (byte)combined,
@@ -105,6 +107,9 @@ namespace PcmHacking
         /// </summary>
         public enum DpidRequestType : byte
         {
+            /// <summary>Stop sending. The PCM keeps streaming until told otherwise.</summary>
+            Halt = Submode.HaltStream,
+
             SingleRow = Submode.SingleRow,
             Stream1 = Submode.Stream1,
             Stream2 = Submode.Stream2
@@ -123,7 +128,7 @@ namespace PcmHacking
                 dpidBytes = dpidBytes.Concat(Enumerable.Repeat((byte)padding, 4 - length));
             }
 
-            byte[] header = new byte[] { Priority.Physical0, DeviceId.Pcm, DeviceId.Tool, Mode.SendDynamicData, (byte)requestType };
+            byte[] header = new byte[] { Priority.Physical0, TargetVPWId, ToolId, Mode.SendDynamicData, (byte)requestType };
             return new Message(header.Concat(dpidBytes).ToArray());
         }
 
@@ -135,20 +140,25 @@ namespace PcmHacking
             ResponseStatus unused;
 
             // The priority byte changes from 6C to 8C after the first tool-present message is sent.
-            if (!TryVerifyInitialBytes(message.GetBytes(), new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, 0x6A }, out unused))
+            if (!TryVerifyInitialBytes(message.GetBytes(), new byte[] { Priority.Physical0, ToolId, TargetVPWId, 0x6A }, out unused))
             {
-                rawLogData = null;
+                rawLogData = null!;
                 return false;
             }
 
             if (message.Length < 11)
             {
-                rawLogData = null;
+                rawLogData = null!;
                 return false;
             }
 
             rawLogData = new RawLogData(message[4], message.GetBytes().Skip(5).Take(6).ToArray());
             return true;
+        }
+
+        public Message CreateCrankRelearnRequest()
+        {
+            return new Message(new byte[] { Priority.Physical0, TargetVPWId, ToolId, Mode.SpecialFunctions, 0x01, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00 });
         }
 
         /// <summary>
@@ -174,7 +184,7 @@ namespace PcmHacking
             */
 
             // Using OBD2 "Physical" addressing.
-            request = new Message(new byte[] { Priority.Physical0, DeviceId.Pcm, DeviceId.Tool, Mode.GetPid, (byte)(pid >> 8), (byte)pid, 0x01 });
+            request = new Message(new byte[] { Priority.Physical0, TargetVPWId, ToolId, Mode.GetPid, (byte)(pid >> 8), (byte)pid, 0x01 });
 
             return request;
         }
@@ -185,9 +195,9 @@ namespace PcmHacking
         public Response<int> ParsePidResponse(Message message)
         {
             ResponseStatus status;
-            if (!this.TryVerifyInitialBytes(
+            if (!TryVerifyInitialBytes(
                 message.GetBytes(), 
-                new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, Mode.GetPid + Mode.Response }, out status))
+                new byte[] { Priority.Physical0, ToolId, TargetVPWId, Mode.GetPid + Mode.Response }, out status))
             {
                 return Response.Create(status, 0);    
             }
@@ -217,7 +227,7 @@ namespace PcmHacking
         /// </summary>
         public Message CreateRamRequest(int address)
         { 
-            Message request = new Message(new byte[] { Priority.Physical0, DeviceId.Pcm, DeviceId.Tool, Mode.GetRam,
+            Message request = new Message(new byte[] { Priority.Block, TargetVPWId, ToolId, Mode.GetRam,
                 (byte)(address >> 16), (byte)(address >> 8), (byte)address, 0x01 });
 
             return request;
@@ -240,9 +250,9 @@ namespace PcmHacking
             }
 
             ResponseStatus status;
-            if (!this.TryVerifyInitialBytes(
+            if (!TryVerifyInitialBytes(
                 message.GetBytes(),
-                new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, Mode.GetRam + Mode.Response }, out status))
+                new byte[] { Priority.Physical0, ToolId, TargetVPWId, Mode.GetRam + Mode.Response }, out status))
             {
                 return Response.Create(status, (uint)0);
             }

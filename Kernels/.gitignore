@@ -1,9 +1,23 @@
 a.out
 *.o
 *.bin
-*.log 
+*.log
 *.disassembly
 *.elf
 *.exe
 *.map
-IDA
+
+# These kernels are built elsewhere: ignore the directory contents, ship the binaries.
+68k-CAN-Asm-P05c/*
+!68k-CAN-Asm-P05c/Kernel-*.bin
+PPC-CAN-Asm-E38/*
+!PPC-CAN-Asm-E38/Kernel-*.bin
+!PPC-CAN-Asm-E38/BootLib-*.bin
+PPC-CAN-Asm-E92/*
+!PPC-CAN-Asm-E92/Kernel-*.bin
+!PPC-CAN-Asm-E92/BootLib-*.bin
+PPC-CAN-Asm-E39/*
+!PPC-CAN-Asm-E39/Kernel-*.bin
+!PPC-CAN-Asm-E39/BootLib-*.bin
+
+/build/

@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -22,7 +23,7 @@ namespace PcmHacking
         /// </summary>
         public async Task SuppressChatter()
         {
-            this.logger.AddDebugMessage("Suppressing VPW chatter.");
+            logger.AddDebugMessage("Suppressing VPW chatter.");
             Message suppressChatter = this.protocol.CreateDisableNormalMessageTransmission();
             await this.device.SendMessage(suppressChatter);
             await this.notifier.ForceNotify();
@@ -34,7 +35,7 @@ namespace PcmHacking
                 Message received = await this.device.ReceiveMessage();
                 if (received != null)
                 {
-                    this.logger.AddDebugMessage("Ignoring chatter: " + received.ToString());
+                    logger.AddDebugMessage("Ignoring chatter: " + received.ToString());
                     break;
                 }
                 else
@@ -74,7 +75,66 @@ namespace PcmHacking
         }
 
         /// <summary>
-        /// Opens the named kernel file. The file must be in the same directory as the EXE.
+        /// Look for a kernel/loader payload embedded in the entry assembly. Single-file builds
+        /// (e.g. the Linux CLI) bundle the kernels into the executable so it runs with no loose
+        /// .bin files alongside it. Matches by file name, ignoring any namespace prefix in the
+        /// manifest resource name. Returns null when no embedded copy is present (e.g. the Windows
+        /// builds, which ship loose kernel files next to the exe).
+        /// </summary>
+        /// <summary>
+        /// True when a manifest resource name refers to the requested kernel file. The build
+        /// flattens resource names to the bare file name (LogicalName), but a namespace prefix
+        /// such as "PcmHacking.Kernel-P01.bin" is also accepted. Deliberately not a plain
+        /// EndsWith: that would let a request for "P01.bin" match "Kernel-P01.bin", and since the
+        /// order of GetManifestResourceNames is undefined, a loose match could pick either of two
+        /// candidates nondeterministically.
+        /// </summary>
+        private static bool IsResourceNameMatch(string resourceName, string fileName)
+        {
+            if (string.Equals(resourceName, fileName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return resourceName.Length > fileName.Length
+                && resourceName[resourceName.Length - fileName.Length - 1] == '.'
+                && resourceName.EndsWith(fileName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static byte[]? TryLoadEmbeddedKernel(string fileName)
+        {
+            System.Reflection.Assembly? assembly = System.Reflection.Assembly.GetEntryAssembly();
+            if (assembly == null)
+            {
+                return null;
+            }
+
+            foreach (string resourceName in assembly.GetManifestResourceNames())
+            {
+                if (IsResourceNameMatch(resourceName, fileName))
+                {
+                    using (Stream? stream = assembly.GetManifestResourceStream(resourceName))
+                    {
+                        if (stream == null)
+                        {
+                            return null;
+                        }
+
+                        using (MemoryStream buffer = new MemoryStream())
+                        {
+                            stream.CopyTo(buffer);
+                            return buffer.ToArray();
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Opens the named kernel file. The file must be in the same directory as the EXE, in a
+        /// Kernels subfolder of it, or embedded in the executable (single-file builds).
         /// </summary>
         public async Task<Response<byte[]>> LoadKernelFromFile(string path)
         {
@@ -84,10 +144,47 @@ namespace PcmHacking
             {
                 return Response.Create(ResponseStatus.Error, file);
             }
+            string finalDir = string.Empty;
+            if(_basePath == string.Empty)
+            {
+                // Not GetExecutingAssembly().Location: that is empty for the memory-loaded
+                // PcmLibrary in the single-exe build, and Path.GetDirectoryName would then throw.
+                finalDir = AppContext.BaseDirectory;
+            }
+            else
+            {
+                finalDir = _basePath;
+            }
 
-            string exePath = System.Reflection.Assembly.GetExecutingAssembly().Location;
-            string exeDirectory = Path.GetDirectoryName(exePath);
-            path = Path.Combine(exeDirectory, path);
+            // A loose file next to the exe takes precedence, so --kernel-dir (or a .bin dropped
+            // there) can override the build. Otherwise look in the Kernels subfolder the build
+            // deploys to.
+            string subfolderPath = Path.Combine(finalDir, "Kernels", Path.GetFileName(path));
+            path = Path.Combine(finalDir, path);
+            if (!File.Exists(path) && File.Exists(subfolderPath))
+            {
+                path = subfolderPath;
+            }
+
+            // With no file either way, fall back to a copy embedded in the executable, which is how
+            // the single-file build ships its kernels.
+            if (!File.Exists(path))
+            {
+                byte[]? embedded = TryLoadEmbeddedKernel(Path.GetFileName(path));
+                if (embedded != null && embedded.Length > 0)
+                {
+                    using (var md5 = System.Security.Cryptography.MD5.Create())
+                    {
+                        string embHash = BitConverter.ToString(md5.ComputeHash(embedded)).Replace("-", "");
+                        string embName = Path.GetFileName(path);
+                        string embType = embName.StartsWith("Loader", StringComparison.OrdinalIgnoreCase) ? "Loader" : "Kernel";
+                        logger.AddUserMessage($"Loaded {embName} ({embedded.Length} bytes, embedded)");
+                        logger.AddUserMessage($"{embType} MD5={embHash}");
+                    }
+
+                    return Response.Create(ResponseStatus.Success, embedded);
+                }
+            }
 
             try
             {
@@ -109,7 +206,14 @@ namespace PcmHacking
                     }
                 }
 
-                logger.AddDebugMessage("Loaded " + path);
+                using (var md5 = System.Security.Cryptography.MD5.Create())
+                {
+                    string hash = BitConverter.ToString(md5.ComputeHash(file)).Replace("-", "");
+                    string fileName = Path.GetFileName(path);
+                    string payloadType = fileName.StartsWith("Loader", StringComparison.OrdinalIgnoreCase) ? "Loader" : "Kernel";
+                    logger.AddUserMessage($"Loaded {fileName} ({file.Length} bytes)");
+                    logger.AddUserMessage($"{payloadType} MD5={hash}");
+                }
             }
             catch (ArgumentException)
             {
@@ -148,9 +252,55 @@ namespace PcmHacking
         /// </remarks>
         public async Task Cleanup()
         {
-            this.logger.AddDebugMessage("Halting the kernel.");
+            // User-visible (not debug): this is the "back to normal" step every read/write/compare ends
+            // with, so the log shows the kernel was halted and codes cleared. ClearTroubleCodes logs its
+            // own "Clearing trouble codes." line. Mirrors the CAN path's messages.
+            logger.AddUserMessage("Returning PCM to normal mode.");
             await this.ExitKernel();
             await this.ClearTroubleCodes();
+        }
+
+        /// <summary>
+        /// Return the PCM to normal operation when the running kernel's bus is not known. The manual
+        /// "Halt Running Kernel" button can be pressed at any time, so the kernel may be running on
+        /// either bus. This sends mode 0x20 and then clears trouble codes on every bus the device can
+        /// reach: CAN 500k first (if supported), then VPW at 4X (if supported) and 1X. A bus the
+        /// device cannot use is simply skipped. Operations that already know the protocol use the
+        /// protocol-specific cleanup instead (this.Cleanup for VPW, the CAN writer/reader for CAN).
+        /// </summary>
+        public async Task HaltKernel(CancellationToken cancellationToken)
+        {
+            // The kernel may be running on either bus, so halt and then clear codes on every bus the
+            // device can reach. Each step logs once here; the per-bus calls below stay silent.
+            logger.AddUserMessage("Halting kernel.");
+
+            bool can = await this.device.SetProtocol(BusProtocol.Can500k);
+            if (can)
+            {
+                this.SetTarget(Target.Pcm);
+                await this.CreateCanCommands().Reboot(cancellationToken, announce: false);
+            }
+
+            bool vpw = await this.device.SetProtocol(BusProtocol.VPW);
+            if (vpw)
+            {
+                this.SetTarget(Target.Pcm);
+                await this.ExitKernel();
+            }
+
+            logger.AddUserMessage("Clearing trouble codes.");
+
+            if (can && await this.device.SetProtocol(BusProtocol.Can500k))
+            {
+                this.SetTarget(Target.Pcm);
+                await this.CreateCanCommands().ClearDiagnosticCodes(cancellationToken, announce: false);
+            }
+
+            if (vpw && await this.device.SetProtocol(BusProtocol.VPW))
+            {
+                this.SetTarget(Target.Pcm);
+                await this.ClearTroubleCodes(announce: false);
+            }
         }
 
         /// <summary>
@@ -166,9 +316,9 @@ namespace PcmHacking
             this.device.ClearMessageQueue();
             if (device.Supports4X)
             {
-                await device.SetVpwSpeed(VpwSpeed.FourX);
+                await device.SetVPWSpeed(VPWSpeed.FourX);
                 await this.device.SendMessage(exitKernel);
-                await device.SetVpwSpeed(VpwSpeed.Standard);
+                await device.SetVPWSpeed(VPWSpeed.Standard);
             }
 
             await this.device.SendMessage(exitKernel);
@@ -179,9 +329,12 @@ namespace PcmHacking
         /// In theory this should only run 10 seconds after rebooting, to ensure that the operating system is running again.
         /// In practice, that hasn't been an issue. It's the other modules (TAC especially) that really need to be reset.
         /// </summary>
-        public async Task ClearTroubleCodes()
+        public async Task ClearTroubleCodes(bool announce = true)
         {
-            this.logger.AddUserMessage("Clearing trouble codes.");
+            if (announce)
+            {
+                logger.AddUserMessage("Clearing trouble codes.");
+            }
             this.device.ClearMessageQueue();
 
             // No timeout because we don't care about responses to these messages.
@@ -226,16 +379,26 @@ namespace PcmHacking
         /// <summary>
         /// Ask the kernel for the ID of the flash chip.
         /// </summary>
-        public async Task<UInt32> QueryFlashChipId(CancellationToken cancellationToken)
+        public async Task<Response<UInt32>> QueryFlashChipId(CancellationToken cancellationToken)
         {
             for (int retries = 0; retries < 3; retries++)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return Response.Create(ResponseStatus.Cancelled, (UInt32)0);
+                }
+
                 await this.SetDeviceTimeout(TimeoutScenario.ReadProperty);
                 Query<UInt32> chipIdQuery = this.CreateQuery<UInt32>(
                     this.protocol.CreateFlashMemoryTypeQuery,
                     this.protocol.ParseFlashMemoryType,
                     cancellationToken);
                 Response<UInt32> chipIdResponse = await chipIdQuery.Execute();
+
+                if (chipIdResponse.Status == ResponseStatus.Cancelled)
+                {
+                    return Response.Create(ResponseStatus.Cancelled, (UInt32)0);
+                }
 
                 if (chipIdResponse.Status != ResponseStatus.Success)
                 {
@@ -247,22 +410,85 @@ namespace PcmHacking
                     continue;
                 }
 
-                return chipIdResponse.Value;
+                return chipIdResponse;
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Response.Create(ResponseStatus.Cancelled, (UInt32)0);
             }
 
             logger.AddUserMessage("Unable to determine which flash chip is in this PCM");
-            return 0;
+            return Response.Create(ResponseStatus.Error, (UInt32)0);
+        }
+
+        /// <summary>
+        /// Ask the kernel whether the IAC driver chip is present.
+        /// </summary>
+        /// <remarks>
+        /// Only the P01/P59 kernel answers this. The chip is probed over the QSPI bus.
+        /// </remarks>
+        public async Task<Response<ushort>> QueryIACDriver(CancellationToken cancellationToken)
+        {
+            for (int retries = 0; retries < 3; retries++)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return Response.Create(ResponseStatus.Cancelled, (ushort)0);
+                }
+
+                await this.SetDeviceTimeout(TimeoutScenario.ReadProperty);
+                Query<ushort> iacQuery = this.CreateQuery<ushort>(
+                    this.protocol.CreateDetectIacQuery,
+                    this.protocol.ParseDetectIac,
+                    cancellationToken);
+                Response<ushort> iacResponse = await iacQuery.Execute();
+
+                if (iacResponse.Status == ResponseStatus.Cancelled)
+                {
+                    return Response.Create(ResponseStatus.Cancelled, (ushort)0);
+                }
+
+                if (iacResponse.Status == ResponseStatus.Success)
+                {
+                    return iacResponse;
+                }
+            }
+
+            return Response.Create(ResponseStatus.Error, (ushort)0);
         }
 
         /// <summary>
         /// Check for a running kernel.
         /// </summary>
         /// <returns></returns>
-        public async Task<UInt32> GetKernelVersion()
+        public static string FormatKernelVersion(UInt64 v)
+        {
+            uint epoch = (uint)((v >> 8) & 0xFFFFFFFF);
+            byte pcmType = (byte)(v & 0xFF);
+            var dt = DateTimeOffset.FromUnixTimeSeconds(epoch).UtcDateTime;
+            return $"{dt:yyyy-MM-dd HH:mm:ss} PCM=0x{pcmType:X2}";
+        }
+
+        /// <summary>
+        /// Ask a running kernel for its version. Returns 0 if no kernel answers.
+        /// </summary>
+        /// <remarks>
+        /// The token is deliberately required rather than optional. There used to be a convenience
+        /// overload without one that forwarded CancellationToken.None; it read identically at the call
+        /// site, so WriteManager picked it up by accident and that step of a write could not be
+        /// cancelled at all. Making the token impossible to omit is what stops that recurring.
+        /// </remarks>
+        public async Task<UInt64> GetKernelVersion(CancellationToken cancellationToken, int maxRetries = 5)
         {
             Message query = this.protocol.CreateKernelVersionQuery();
-            for (int retryCount = 0; retryCount < 5; retryCount++)
+            for (int retryCount = 0; retryCount < maxRetries; retryCount++)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return 0;
+                }
+
                 if (!await this.device.SendMessage(query))
                 {
                     await Task.Delay(100);
@@ -276,13 +502,18 @@ namespace PcmHacking
                     continue;
                 }
 
-                Response<UInt32> response = this.protocol.ParseKernelVersion(reply);
+                Response<UInt64> response = this.protocol.ParseKernelVersion(reply);
                 if ((response.Status == ResponseStatus.Success) && (response.Value != 0))
                 {
                     return response.Value;
                 }
 
                 if (response.Status == ResponseStatus.Refused)
+                {
+                    return 0;
+                }
+
+                if (cancellationToken.IsCancellationRequested)
                 {
                     return 0;
                 }
@@ -303,7 +534,8 @@ namespace PcmHacking
             int claimedSize = Math.Min(4096, payload.Length);
 
             // Since we're going to lie about the size, we need to check for overflow ourselves.
-            if (info.HardwareType == PcmType.P01_P59)
+            // TODO: Can we just use the real size?
+            if (info.HardwareType == PcmType.P01 || info.HardwareType == PcmType.P59)
             {
                 if (info.KernelBaseAddress + payload.Length > 0xFFCDFF)
                 {
@@ -325,24 +557,45 @@ namespace PcmHacking
             }
 
             logger.AddDebugMessage($"Sending upload request for {(info.LoaderRequired ? "loader" : "kernel")} size {payload.Length}, loadaddress {loadAddress.ToString("X6")}");
+            logger.AddUserMessage("Requesting upload permission.");
 
-            Query<bool> uploadPermissionQuery = new Query<bool>(
-                this.device,
-                () => protocol.CreateUploadRequest(info, claimedSize),
-                (message) => protocol.ParseUploadPermissionResponse(info, message),
-                this.logger,
-                cancellationToken,
-                this.notifier);
+            async Task<bool> RequestUploadPermission()
+            {
+                Query<bool> query = new Query<bool>(
+                    this.device,
+                    () => protocol.CreateUploadRequest(info, claimedSize),
+                    (message) => protocol.ParseUploadPermissionResponse(info, message),
+                    this.logger,
+                    cancellationToken,
+                    this.notifier);
 
-            Response<bool> permissionResponse = await uploadPermissionQuery.Execute();
-            bool uploadAllowed = permissionResponse.Status == ResponseStatus.Success && permissionResponse.Value;
+                Response<bool> response = await query.Execute();
+                return response.Status == ResponseStatus.Success && response.Value;
+            }
+
+            bool uploadAllowed = await RequestUploadPermission();
+
+            // Over a slow link (e.g. Bluetooth) the switch to VPW 4x can stall long enough for the PCM's
+            // security session to time out and re-lock, so the upload request is refused with the
+            // security code (7F 34 33) even though the earlier unlock succeeded. Re-establish security and
+            // try again. The re-unlock and the retried request can themselves be glitched by the link, so
+            // give the recovery a few attempts rather than one.
+            for (int recovery = 1; !uploadAllowed && recovery <= 3; recovery++)
+            {
+                logger.AddUserMessage($"Upload permission denied; re-unlocking and retrying (attempt {recovery})...");
+                if (await this.UnlockEcu(info.KeyAlgorithm, cancellationToken))
+                {
+                    uploadAllowed = await RequestUploadPermission();
+                }
+            }
 
             if (!uploadAllowed)
             {
                 logger.AddUserMessage(
                     $"Permission to upload {(info.LoaderRequired ? "Loader" : "Kernel")} was denied." +
                     Environment.NewLine +
-                    "If this persists, try cutting power to the PCM, restoring power, waiting ten seconds, and trying again."
+                    "This usually means communication started before the PCM finished its power-on security delay. " +
+                    "Cut power to the PCM, restore power, wait about 10 seconds, then try again."
                     );
                 return false;
             }
@@ -389,7 +642,7 @@ namespace PcmHacking
                 int bytesSent = payload.Length - offset;
                 int percentDone = bytesSent * 100 / payload.Length;
 
-                this.logger.AddUserMessage($"{(info.LoaderRequired ? "Loader" : "Kernel")} upload {percentDone}% complete.");
+                logger.AddUserMessage($"{(info.LoaderRequired ? "Loader" : "Kernel")} upload {percentDone}% complete.");
 
                 if (cancellationToken.IsCancellationRequested)
                 {
@@ -416,19 +669,27 @@ namespace PcmHacking
                 }
             }
 
-            this.logger.AddUserMessage($"{(info.LoaderRequired ? "Loader" : "Kernel")} upload 100% complete.");
+            logger.AddUserMessage($"{(info.LoaderRequired ? "Loader" : "Kernel")} upload 100% complete.");
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
 
             if (ReportKernelID && info.KernelVersionSupport)
             {
-                // Consider: Allowing caller to call GetKernelVersion(...)?
-                // Consider: return kernel version rather than boolean?
-                UInt32 kernelVersion = await this.GetKernelVersion();
-                if (kernelVersion == 0)
+                UInt64 kernelVersion = await this.GetKernelVersion(cancellationToken);
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    this.logger.AddUserMessage($"{(info.LoaderRequired ? "Loader" : "Kernel")} failed to start.");
                     return false;
                 }
-                this.logger.AddUserMessage($"{(info.LoaderRequired ? "Loader" : "Kernel")} Version: {kernelVersion.ToString("X8")}");
+
+                if (kernelVersion == 0)
+                {
+                    logger.AddUserMessage($"{(info.LoaderRequired ? "Loader" : "Kernel")} failed to start.");
+                    return false;
+                }
+                logger.AddUserMessage($"{(info.LoaderRequired ? "Loader" : "Kernel")} Version: {FormatKernelVersion(kernelVersion)}");
             }
 
             if (info.LoaderRequired)
@@ -444,11 +705,11 @@ namespace PcmHacking
         /// <summary>
         /// Does everything required to switch to VPW 4x
         /// </summary>
-        public async Task<bool> VehicleSetVPW4x(OSIDInfo pcmInfo, VpwSpeed newSpeed)
+        public async Task<bool> VehicleSetVPW4x(OSIDInfo pcmInfo, VPWSpeed newSpeed)
         {
             if (!device.Supports4X) 
             {
-                if (newSpeed == VpwSpeed.FourX)
+                if (newSpeed == VPWSpeed.FourX)
                 {
                     // where there is no support only report no switch to 4x
                     logger.AddUserMessage("This interface does not support VPW 4x");
@@ -456,7 +717,7 @@ namespace PcmHacking
                 return true;
             }
 
-            if ((newSpeed == VpwSpeed.FourX) && !this.device.Enable4xReadWrite)
+            if ((newSpeed == VPWSpeed.FourX) && !this.device.Enable4xReadWrite)
             {
                 logger.AddUserMessage("4X communications disabled by configuration.");
                 return true;
@@ -476,7 +737,7 @@ namespace PcmHacking
             }
 
             // Configure the vehicle bus when switching to 4x
-            if (newSpeed == VpwSpeed.FourX)
+            if (newSpeed == VPWSpeed.FourX)
             {
                 logger.AddUserMessage("Attempting switch to VPW 4x");
                 await device.SetTimeout(TimeoutScenario.ReadProperty);
@@ -484,7 +745,7 @@ namespace PcmHacking
                 // The list of modules may not be useful after all, but 
                 // checking for an empty list indicates an uncooperative
                 // module on the VPW bus.
-                List<byte> modules = await this.RequestHighSpeedPermission(notifier);
+                List<byte>? modules = await this.RequestHighSpeedPermission(notifier);
                 if (modules == null)
                 {
                     // A device has refused the switch to high speed mode.
@@ -499,15 +760,19 @@ namespace PcmHacking
 
                 // Check for any devices that refused to switch to 4X speed.
                 // These responses usually get lost, so this code might be pointless.
+                // Like RequestHighSpeedPermission above, this listens directly on the device
+                // rather than via Query<T>: the refusals can come from any module on the bus,
+                // and Query<T>'s inbound filter would drop everything except replies from a
+                // single addressed module.
                 Stopwatch sw = new Stopwatch();
                 sw.Start();
-                Message response = null;
 
                 // WARNING: The AllPro stopped receiving permission-to-upload messages when this timeout period
-                // was set to 1500ms.  Reducing it to 500 seems to have fixed that problem. 
-                // 
+                // was set to 1500ms.  Reducing it to 500 seems to have fixed that problem.
+                //
                 // It would be nice to find a way to wait equally long with all devices, as refusal messages
-                // are still a potetial source of trouble. 
+                // are still a potetial source of trouble.
+                Message? response = null;
                 while (((response = await this.device.ReceiveMessage()) != null) && (sw.ElapsedMilliseconds < 500))
                 {
                     Response<bool> refused = this.protocol.ParseHighSpeedRefusal(response);
@@ -522,7 +787,7 @@ namespace PcmHacking
                     if (refused.Value == false)
                     {
                         // TODO: Add module number.
-                        this.logger.AddUserMessage("Module refused high-speed switch.");
+                        logger.AddUserMessage("Module refused high-speed switch.");
                         return false;
                     }
                 }
@@ -533,7 +798,7 @@ namespace PcmHacking
             }
 
             // Request the device to change
-            await device.SetVpwSpeed(newSpeed);
+            await device.SetVPWSpeed(newSpeed);
 
             // Since we had some issue with other modules not staying quiet...
             await this.ForceSendToolPresentNotification();
@@ -544,8 +809,13 @@ namespace PcmHacking
         /// <summary>
         /// Ask all of the devices on the VPW bus for permission to switch to 4X speed.
         /// </summary>
-        private async Task<List<byte>> RequestHighSpeedPermission(ToolPresentNotifier notifier)
+        private async Task<List<byte>?> RequestHighSpeedPermission(ToolPresentNotifier notifier)
         {
+            // This is a broadcast exchange: every module on the bus may answer, and a single
+            // refusal must abort the switch. It deliberately drives the device directly rather
+            // than through Query<T>, because Query<T> installs an inbound filter that keeps only
+            // replies from the one module it addressed. That filter would discard the other
+            // modules' grant/refuse responses we specifically need to collect here.
             Message permissionCheck = this.protocol.CreateHighSpeedPermissionRequest(DeviceId.Broadcast);
             await this.device.SendMessage(permissionCheck);
 
@@ -553,11 +823,11 @@ namespace PcmHacking
             // So until that gets fixed, we could miss a 'refuse' response and try to switch
             // to 4X anyhow. That just results in an aborted read attempt, with no harm done.
             List<byte> result = new List<byte>();
-            Message response = null;
+            Message? response = null;
             bool anyRefused = false;
             while ((response = await this.device.ReceiveMessage()) != null)
             {
-                this.logger.AddDebugMessage("Parsing " + response.GetBytes().ToHex());
+                logger.AddDebugMessage("Parsing " + response.GetBytes().ToHex());
                 Protocol.HighSpeedPermissionResult parsed = this.protocol.ParseHighSpeedPermissionResponse(response);
                 if (!parsed.IsValid)
                 {
@@ -569,7 +839,7 @@ namespace PcmHacking
 
                 if (parsed.PermissionGranted)
                 {
-                    this.logger.AddUserMessage(string.Format("Module 0x{0:X2} ({1}) has agreed to enter high-speed mode.", parsed.DeviceId, DeviceId.DeviceCategory(parsed.DeviceId)));
+                    logger.AddUserMessage(string.Format("Module 0x{0:X2} ({1}) has agreed to enter high-speed mode.", parsed.DeviceId, DeviceId.DeviceCategory(parsed.DeviceId)));
 
                     // Forcing a notification message should help ELM devices receive responses.
                     await notifier.ForceNotify();
@@ -577,7 +847,7 @@ namespace PcmHacking
                     continue;
                 }
 
-                this.logger.AddUserMessage(string.Format("Module 0x{0:X2} ({1}) has refused to enter high-speed mode.", parsed.DeviceId, DeviceId.DeviceCategory(parsed.DeviceId)));
+                logger.AddUserMessage(string.Format("Module 0x{0:X2} ({1}) has refused to enter high-speed mode.", parsed.DeviceId, DeviceId.DeviceCategory(parsed.DeviceId)));
                 anyRefused = true;
             }
 
@@ -608,21 +878,21 @@ namespace PcmHacking
 
                 if (!await device.SendMessage(message))
                 {
-                    this.logger.AddDebugMessage("WritePayload: Unable to send message.");
+                    logger.AddDebugMessage("WritePayload: Unable to send message.");
                     continue;
                 }
 
-                if (await WaitForSuccess(this.protocol.ParseUploadResponse, cancellationToken))
+                if (await WaitForSuccess(this.protocol.ParseUploadResponse, cancellationToken, request: message))
                 {
                     return Response.Create(ResponseStatus.Success, true, retryCount);
                 }
 
-                this.logger.AddDebugMessage("WritePayload: Upload request failed.");
+                logger.AddDebugMessage("WritePayload: Upload request failed.");
                 await Task.Delay(100);
                 await this.SendToolPresentNotification();
             }
 
-            this.logger.AddDebugMessage("WritePayload: Giving up.");
+            logger.AddDebugMessage("WritePayload: Giving up.");
             return Response.Create(ResponseStatus.Error, false, retryCount);
         }
     }

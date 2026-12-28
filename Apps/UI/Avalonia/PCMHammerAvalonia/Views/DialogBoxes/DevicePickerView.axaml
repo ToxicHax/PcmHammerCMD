@@ -1,0 +1,109 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:PCMHammerAvalonia.ViewModels"
+             x:Class="PCMHammerAvalonia.Views.DialogBoxes.DevicePickerView"
+             x:DataType="vm:DevicePickerViewModel"
+             mc:Ignorable="d">
+
+    <DockPanel>
+        <!-- Bottom Status Bar -->
+        <Border DockPanel.Dock="Bottom"
+                Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}"
+                BorderThickness="0,1,0,0"
+                Padding="6,4">
+            <TextBlock Text="{Binding StatusText}"
+                       HorizontalAlignment="Stretch"/>
+        </Border>
+
+        <!-- Main Body Content -->
+        <StackPanel Margin="8" Spacing="8">
+            <!-- Category Selection -->
+            <HeaderedContentControl Header="Device Category">
+                <WrapPanel Orientation="Horizontal" Margin="5">
+                    <RadioButton x:Name="SerialDeviceRadioButton"
+                                 Margin="0,0,10,0"
+                                 GroupName="DeviceCategory"
+                                 Content="{Binding SerialCategoryLabel}"
+                                 IsChecked="{Binding IsSerialDeviceSelected, Mode=TwoWay}"/>
+                    <RadioButton x:Name="J2534DeviceRadioButton"
+                                 Margin="0,0,10,0"
+                                 GroupName="DeviceCategory"
+                                 Content="J2534 Device"
+                                 IsEnabled="{Binding IsJ2534Supported}"
+                                 ToolTip.Tip="{Binding J2534UnsupportedTooltip}"
+                                 IsChecked="{Binding IsJ2534DeviceSelected, Mode=TwoWay}"/>
+                    <RadioButton x:Name="NoneDeviceRadioButton"
+                                 GroupName="DeviceCategory"
+                                 Content="None"
+                                 IsChecked="{Binding IsNoneSelected, Mode=TwoWay}"/>
+                </WrapPanel>
+            </HeaderedContentControl>
+
+            <!-- Serial Device Options -->
+            <HeaderedContentControl Header="{Binding SerialOptionsHeader}"
+                                    IsVisible="{Binding #SerialDeviceRadioButton.IsChecked}">
+                <StackPanel Margin="5" Spacing="4">
+                    <Label Content="{Binding SerialPortLabel}"
+                           Target="{Binding #SerialPortComboBox}"/>
+                    <ComboBox x:Name="SerialPortComboBox"
+                              Margin="0,0,0,8"
+                              HorizontalAlignment="Stretch"
+                              ItemsSource="{Binding SerialPorts}"
+                              DisplayMemberBinding="{Binding Name}"
+                              SelectedItem="{Binding SerialPort}"/>
+
+                    <Label Content="Device Type"
+                           Target="{Binding #SerialDeviceTypeComboBox}"/>
+                    <ComboBox x:Name="SerialDeviceTypeComboBox"
+                              HorizontalAlignment="Stretch"
+                              ItemsSource="{Binding SerialDevices}"
+                              DisplayMemberBinding="{Binding Display}"
+                              SelectedValueBinding="{Binding Key}"
+                              SelectedValue="{Binding SerialPortDeviceType}"/>
+                </StackPanel>
+            </HeaderedContentControl>
+
+            <!-- J2534 Device Options -->
+            <HeaderedContentControl Header="J2534 Device Options"
+                                    IsVisible="{Binding #J2534DeviceRadioButton.IsChecked}">
+                <StackPanel Margin="5" Spacing="4">
+                    <Label Content="Device Type"
+                           Target="{Binding #J2534DeviceTypeComboBox}"/>
+                    <ComboBox x:Name="J2534DeviceTypeComboBox"
+                              HorizontalAlignment="Stretch"
+                              ItemsSource="{Binding J2534Devices}"
+                              SelectedItem="{Binding J2534DeviceType}"/>
+                </StackPanel>
+            </HeaderedContentControl>
+
+            <!-- Options & Actions -->
+            <CheckBox x:Name="Enable4xCommunication"
+                      Content="Enable 4x Communication"
+                      Margin="5,0,0,0"
+                      IsChecked="{Binding Enable4xReadWrite}"/>
+
+            <WrapPanel Orientation="Horizontal"
+                       HorizontalAlignment="Right"
+                       Margin="0,10,0,0">
+                <Button Content="Auto Detect" Width="120" Margin="5,5,0,0" Command="{Binding AutoDetectCommand}" IsEnabled="{Binding !IsBusy}"/>
+                <Button Content="Test"        Width="120" Margin="5,5,0,0" Command="{Binding TestCommand}" IsEnabled="{Binding !IsBusy}"/>
+                <Button Content="Cancel"      Width="120" Margin="5,5,0,0" Command="{Binding CancelCommand}" HotKey="Escape"/>
+                <Button Content="OK"          Width="120" Margin="5,5,0,0" Command="{Binding AcceptCommand}" HotKey="Enter" IsEnabled="{Binding !IsBusy}"/>
+            </WrapPanel>
+
+            <!-- A plain button dressed as a link; opens the recommended interface's purchase page -->
+            <Button x:Name="BuyDeviceLink"
+                    Click="BuyDeviceLink_Click"
+                    IsVisible="{Binding IsBuyLinkVisible}"
+                    Padding="0" Margin="5,0,0,0"
+                    Background="Transparent" BorderThickness="0"
+                    HorizontalAlignment="Left" Cursor="Hand">
+                <TextBlock Text="{Binding BuyLinkText}" TextDecorations="Underline" TextWrapping="Wrap"
+                           Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"/>
+            </Button>
+        </StackPanel>
+    </DockPanel>
+</UserControl>

@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -90,11 +91,11 @@ namespace PcmHacking
         /// <summary>
         /// Get the time required for the given scenario.
         /// </summary>
-        public override int GetTimeoutMilliseconds(TimeoutScenario scenario, VpwSpeed speed)
+        public override int GetTimeoutMilliseconds(TimeoutScenario scenario, VPWSpeed speed)
         {
             int milliseconds;
 
-            if (speed == VpwSpeed.Standard)
+            if (speed == VPWSpeed.Standard)
             {
                 switch (scenario)
                 {
@@ -119,7 +120,8 @@ namespace PcmHacking
                         break;
 
                     case TimeoutScenario.WriteMemoryBlock:
-                        milliseconds = 250;
+                        // Covers the kernel's flash program time before it replies. AT ST caps at 1020.
+                        milliseconds = 1200;
                         break;
 
                     case TimeoutScenario.SendKernel:
@@ -179,7 +181,7 @@ namespace PcmHacking
                         break;
 
                     case TimeoutScenario.WriteMemoryBlock:
-                        milliseconds = 170;
+                        milliseconds = 600;
                         break;
 
                     case TimeoutScenario.SendKernel:
@@ -216,7 +218,28 @@ namespace PcmHacking
 
             return milliseconds;
         }
-            
+
+        // Based on scantool method, changed to use AT MA and added extra timing. Needs testing!
+        public override async Task<byte?> ReadBroadcastState(byte command)
+        {
+            await this.SendNoReply("AT MA");
+            await Task.Delay(600);
+            await this.SendNoReply("\r");
+            string monitorResponse;
+            try
+            {
+                monitorResponse = await this.ReadELMLine();
+            }
+            catch (TimeoutException)
+            {
+                this.Logger.AddDebugMessage("Timeout waiting for AT MA response.");
+                return null;
+            }
+            this.Logger.AddDebugMessage("Response to AT MA: " + monitorResponse);
+            return FindBroadcastState(monitorResponse, command);
+        }
+
+
         /// <summary>
         /// Send a message, do not expect a response.
         /// </summary>

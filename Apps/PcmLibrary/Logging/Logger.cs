@@ -1,12 +1,22 @@
-﻿//#define FAST_LOGGING
-
+﻿// SPDX-License-Identifier: GPL-3.0-only
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Linq;
 using System.Threading.Tasks;
 
+// I'm a little surprised that this workaround is still needed.
+// https://stackoverflow.com/questions/62648189/testing-c-sharp-9-0-in-vs2019-cs0518-isexternalinit-is-not-defined-or-imported
+namespace System.Runtime.CompilerServices
+{
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    internal class IsExternalInit { }
+}
+
 namespace PcmHacking
-{    
+{
+    public record LogRowElement(string ParameterId, string ParameterName, string Units, string ValueAsString, double ValueAsNumber);
+
     /// <summary>
     /// Thrown when the PCM does not support a requested parameter.
     /// </summary>
@@ -50,17 +60,16 @@ namespace PcmHacking
         private readonly uint osid;
         private readonly DpidConfiguration dpidConfiguration;
         private readonly MathValueProcessor mathValueProcessor;
-        private DpidCollection dpids;
-        private CanLogger canLogger;
-        private ILogger uiLogger;
+        private DpidCollection dpids = null!;
+        private ILogger uiLogger = null!;
 
         public DpidConfiguration DpidConfiguration {  get { return this.dpidConfiguration; } }
 
         public MathValueProcessor MathValueProcessor {  get { return this.mathValueProcessor; } }
 
-        public CanLogger CanLogger { get { return this.canLogger; } }
-
         protected Vehicle Vehicle { get { return this.vehicle; } }
+
+        protected uint Osid { get { return this.osid; } }
 
         protected DpidCollection Dpids {  get { return this.dpids; } }
 
@@ -70,11 +79,10 @@ namespace PcmHacking
         /// Constructor.
         /// </summary>
         protected Logger(
-            Vehicle vehicle, 
-            CanLogger canLogger,
-            uint osid, 
-            DpidConfiguration dpidConfiguration, 
-            MathValueProcessor mathValueProcessor, 
+            Vehicle vehicle,
+            uint osid,
+            DpidConfiguration dpidConfiguration,
+            MathValueProcessor mathValueProcessor,
             ILogger uiLogger)
         {
             this.vehicle = vehicle;
@@ -82,7 +90,6 @@ namespace PcmHacking
             this.dpidConfiguration = dpidConfiguration;
             this.mathValueProcessor = mathValueProcessor;
             this.uiLogger = uiLogger;
-            this.canLogger = canLogger;
         }
 
         /// <summary>
@@ -94,7 +101,7 @@ namespace PcmHacking
             IEnumerable<LogColumn> columns, 
             bool deviceSupportsSingleDpid,
             bool deviceSupportsStreaming,
-            CanLogger canLogger,
+            BusProtocol bus,
             ILogger uiLogger)
         {
             DpidConfiguration dpidConfiguration = new DpidConfiguration();
@@ -107,14 +114,14 @@ namespace PcmHacking
             // Separate PCM columns from Math columns
             foreach (LogColumn column in columns)
             {
-                PcmParameter pcmParameter = column.Parameter as PcmParameter;
+                PcmParameter? pcmParameter = column.Parameter as PcmParameter;
                 if (pcmParameter != null)
                 {
                     pcmColumns.Add(column);
                     continue;
                 }
 
-                MathParameter mathParameter = column.Parameter as MathParameter;
+                MathParameter? mathParameter = column.Parameter as MathParameter;
                 if (mathParameter != null)
                 {
                     mathColumns.Add(column);
@@ -148,10 +155,10 @@ namespace PcmHacking
 
             // Populate DPIDs with two-byte values
             byte groupId = 0xFE;
-            ParameterGroup group = new ParameterGroup(groupId);
+            ParameterGroup? group = new ParameterGroup(groupId);
             foreach (LogColumn column in pcmColumns)
             {
-                PcmParameter pcmParameter = column.Parameter as PcmParameter;
+                PcmParameter? pcmParameter = column.Parameter as PcmParameter;
                 if (pcmParameter == null)
                 {
                     continue;
@@ -174,7 +181,7 @@ namespace PcmHacking
                     dpidConfiguration.ParameterGroups.Add(group);
                     groupId--;
 
-                    if (groupId < 0xFB)
+                    if (groupId < 0xF9)
                     {
                         throw new ParameterNotSupportedException(
                             $"The PCM cannot send this much data.{System.Environment.NewLine}Please un-select some parameters.");
@@ -215,6 +222,20 @@ namespace PcmHacking
                 group = null;
             }
 
+            // The groups above are only a row layout on CAN, so the ELM single-DPID quirk guarded
+            // against below cannot apply.
+            if (bus == BusProtocol.Can500k)
+            {
+                return new GmlanPollingLogger(
+                    vehicle,
+                    osid,
+                    dpidConfiguration,
+                    new MathValueProcessor(
+                        dpidConfiguration,
+                        dependencies),
+                    uiLogger);
+            }
+
             if (!deviceSupportsSingleDpid && dpidConfiguration.ParameterGroups.Count == 1)
             {
                 throw new NeedMoreParametersException("Add more parameters to begin logging.");
@@ -230,7 +251,6 @@ namespace PcmHacking
             {
                 return new FastLogger(
                     vehicle,
-                    canLogger,
                     osid,
                     dpidConfiguration,
                     new MathValueProcessor(
@@ -242,7 +262,6 @@ namespace PcmHacking
             {
                 return new SlowLogger(
                     vehicle,
-                    canLogger,
                     osid,
                     dpidConfiguration,
                     new MathValueProcessor(
@@ -256,27 +275,92 @@ namespace PcmHacking
         {
             IEnumerable<string> columns = this.dpidConfiguration.GetParameterNames();
             columns = columns.Concat(this.mathValueProcessor.GetHeaderNames());
-            columns = columns.Concat(this.canLogger.GetParameterNames());
             return columns;
         }
 
         /// <summary>
         /// Invoke this once to begin a logging session.
         /// </summary>
+        /// <summary>
+        /// Parameters the PCM refused during <see cref="StartLogging"/>, which are therefore not in
+        /// the log. Empty unless the profile asked for something this operating system lacks.
+        /// </summary>
+        public IReadOnlyList<Parameter> UnsupportedParameters => this.unsupportedParameters;
+
+        private readonly List<Parameter> unsupportedParameters = new List<Parameter>();
+
         public async Task<bool> StartLogging()
         {
-            this.dpids = await this.vehicle.ConfigureDpids(this.dpidConfiguration, this.osid);
-
-            if (this.dpids == null)
+            try
             {
-                return false;
+                this.unsupportedParameters.Clear();
+                if (!await this.ConfigureParameters())
+                {
+                    return false;
+                }
+
+                // After the module has had its say, because what it refused is taken out of the
+                // groups - and a math column computed from something no longer being read has
+                // nothing to work with.
+                foreach (Parameter parameter in this.mathValueProcessor.RemoveColumnsWithMissingDependencies())
+                {
+                    this.uiLogger.AddUserMessage(
+                        parameter.Name
+                        + " is calculated from a parameter this PCM does not supply, so it will not be logged.");
+
+                    this.MarkUnsupported(parameter);
+                }
+
+                // Everything asked for was refused, so there is nothing to poll.
+                if (this.dpidConfiguration.ParameterGroups.Count == 0)
+                {
+                    this.uiLogger.AddUserMessage(
+                        "None of the selected parameters are available on this PCM.");
+                    return false;
+                }
+
+                // This part differs for the fast and slow loggers.
+                await this.StartLoggingInternal();
+                return true;
             }
-
-            // This part differs for the fast and slow loggers.
-            await this.StartLoggingInternal();
-
-            return true;
+            catch (LoggingNotSupportedException)
+            {
+                // Must reach the caller. Reported as a failed attempt, it would be retried forever.
+                throw;
+            }
+            catch (Exception exception)
+            {
+                this.uiLogger.AddUserMessage("Unable to start logging: " + exception.Message);
+                this.uiLogger.AddDebugMessage(exception.ToString());
+                return false;
+            }            
         }
+
+        /// <summary>
+        /// Tell the module which parameters to supply, and drop the ones it refuses. DPIDs by
+        /// default; a polling logger has nothing to configure and checks availability instead.
+        /// </summary>
+        protected virtual async Task<bool> ConfigureParameters()
+        {
+            this.dpids = await this.vehicle.ConfigureDpids(
+                this.dpidConfiguration, this.osid, this.unsupportedParameters);
+
+            return this.dpids != null;
+        }
+
+        /// <summary>Record a parameter this module will not supply, so the UI can un-tick it.</summary>
+        protected void MarkUnsupported(Parameter parameter)
+        {
+            this.unsupportedParameters.Add(parameter);
+        }
+
+        /// <summary>
+        /// Stop asking the PCM for data so something else can use the bus, and start again after.
+        /// Nothing to do unless the PCM was told to send data unprompted.
+        /// </summary>
+        public virtual Task Suspend() => Task.CompletedTask;
+
+        public virtual Task Resume() => Task.CompletedTask;
 
         protected abstract Task<bool> StartLoggingInternal();
 
@@ -284,7 +368,7 @@ namespace PcmHacking
         /// Invoke this repeatedly to get each row of data from the PCM.
         /// </summary>
         /// <returns></returns>
-        public async Task<IEnumerable<string>> GetNextRow()
+        public async Task<IEnumerable<string>?> GetNextRow()
         {
             LogRowParser row = new LogRowParser(this.dpidConfiguration);
 
@@ -296,17 +380,45 @@ namespace PcmHacking
                 PcmParameterValues dpidValues = row.Evaluate();
 
                 IEnumerable<string> mathValues = this.mathValueProcessor.GetMathValues(dpidValues);
-                IEnumerable<string> canValues = this.canLogger.GetParameterValues().Select(x => x.Value);
 
                 return dpidValues
                         .Select(x => x.Value.ValueAsString)
                         .Concat(mathValues)
-                        .Concat(canValues)
                         .ToArray();
             }
             else
             {
                 return null;
+            }
+        }
+
+        public async Task<IEnumerable<LogRowElement>> GetNextRowV2()
+        {
+            LogRowParser row = new LogRowParser(this.dpidConfiguration);
+
+            // This part differs for the fast and slow loggers.
+            await this.GetNextRowInternal(row);
+
+            if (row.IsComplete)
+            {
+                PcmParameterValues dpidValues = row.Evaluate();
+                IEnumerable<LogRowElement> pcmValues = dpidValues.Select(
+                    x => new LogRowElement(
+                        x.Key.Parameter.Id,
+                        x.Key.Parameter.Name,
+                        x.Key.Conversion.Units,
+                        x.Value.ValueAsString,
+                        x.Value.ValueAsDouble));
+
+                IEnumerable<LogRowElement> mathValues = this.mathValueProcessor.GetMathValuesV2(dpidValues);
+
+                return pcmValues
+                    .Concat(mathValues)
+                    .ToArray();
+            }
+            else
+            {
+                return new LogRowElement[0];
             }
         }
 

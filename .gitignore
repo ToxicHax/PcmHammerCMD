@@ -1,5 +1,8 @@
 LocalOnly/
 
+# Local build/packaging output (Apps/build/*, installer)
+/dist/
+
 # Kernel build side-effect
 *.map
 
@@ -26,6 +29,7 @@ bld/
 [Bb]in/
 [Oo]bj/
 [Ll]og/
+*_wpftmp.csproj
 
 # Visual Studio 2015 cache/options directory
 .vs/
@@ -264,3 +268,14 @@ paket-files/
 # Python Tools for Visual Studio (PTVS)
 __pycache__/
 *.pyc
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Kernel-BlackBox.bin
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Kernel-E54.bin
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Kernel-P01.bin
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Kernel-P04.bin
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Kernel-P04_Early.bin
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Kernel-P05.bin
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Kernel-P08.bin
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Kernel-P10.bin
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Kernel-P11.bin
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Kernel-P12.bin
+/Apps/UI/UnoUI/PcmHacking.UnoUI/Assets/Kernels/Loader-P04.bin

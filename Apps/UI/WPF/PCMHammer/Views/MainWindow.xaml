@@ -1,0 +1,193 @@
+﻿<Window x:Class="PCMHammer.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:local="clr-namespace:PCMHammer"
+        xmlns:helpers="clr-namespace:PCMHammer.Helpers"
+        xmlns:views="clr-namespace:PCMHammer.Views"
+        mc:Ignorable="d"
+        ThemeMode="System"
+        Title="{Binding WindowTitle}" Height="638" Width="800"
+        Loaded="Window_Loaded"
+        Closing="Window_Closing">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Menu>
+            <MenuItem Header="_File">
+                <MenuItem Header="_Load File..."        Command="{Binding LoadFileCommand}"/>
+                <MenuItem Header="_Save File..."        Command="{Binding SaveFileCommand}"/>
+                <MenuItem Header="Save File _As..."     Command="{Binding SaveFileAsCommand}"/>
+                <Separator/>
+                <MenuItem Header="_Import Bin..."       Command="{Binding ImportModuleCommand}"
+                          Visibility="{Binding IsModuleImportAllowed, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+                <MenuItem Header="_Export Bin..."       Command="{Binding ExportBinCommand}"/>
+                <Separator/>
+                <MenuItem Header="Save _Results Log"    Command="{Binding SaveResultsLogCommand}"/>
+                <MenuItem Header="Save _Debug Log"      Command="{Binding SaveDebugLogCommand}"/>
+                <!-- Hidden until Tools > Bus Monitor opens the tool, matching WinForms. -->
+                <MenuItem Header="Save _Bus Monitor Log" Command="{Binding SaveBusMonitorLogCommand}"
+                          Visibility="{Binding IsBusMonitorVisible, Converter={StaticResource BooleanToVisibility}}"/>
+                <Separator/>
+                <MenuItem Header="E_xit"                Command="{Binding ExitCommand}"/>
+            </MenuItem>
+            <MenuItem Header="_Tools">
+                <MenuItem Header="_Read Entire PCM" Command="{Binding ReadPCMCommand}"/>
+                <MenuItem Header="_Verify Entire PCM" Command="{Binding VerifyPCMCommand}"/>
+                <MenuItem Header="_Change VIN" Command="{Binding ChangeVINCommand}"/>
+                <Separator Height="2"/>
+                <MenuItem Header="Write _Parameters" Command="{Binding WriteParametersCommand}"/>
+                <MenuItem Header="Write _OS, Calibration &amp; Boot" Command="{Binding WriteOSCalibrationBootCommand}"/>
+                <MenuItem Header="Write _Full Flash (Clone)" Command="{Binding WriteFullFlashCloneCommand}"/>
+                <Separator Height="2"/>
+                <!-- Recovery: for a PCM held in its boot loader (reset/recovery pin grounded). It
+                     reports no OSID, so the user names the type and we skip detection entirely. -->
+                <MenuItem Header="PCM _Recovery">
+                    <MenuItem Header="_Read..."  Command="{Binding RecoveryReadCommand}"/>
+                    <MenuItem Header="_Write..." Command="{Binding RecoveryWriteCommand}"/>
+                </MenuItem>
+                <Separator Height="2"/>
+                <MenuItem Header="_Test File Checksums..." Command="{Binding TestFileChecksumsCommand}"/>
+                <MenuItem Header="Brute Force _Unlock..." Command="{Binding BruteForceUnlockCommand}"/>
+                <MenuItem Header="Bus _Monitor" Command="{Binding ShowBusMonitorCommand}"
+                          ToolTip="Show the Bus Monitor tab and switch to it."/>
+                <Separator Height="2"/>
+                <MenuItem Header="_Halt Running Kernel" Command="{Binding HaltRunningKernelCommand}"/>
+            </MenuItem>
+            <MenuItem Header="_Options">
+                <MenuItem Header="_User Defined Key" Command="{Binding UserDefinedKeyCommand}"/>
+                <MenuItem Header="_Settings" Command="{Binding SettingsCommand}"/>
+            </MenuItem>
+        </Menu>
+
+        <Grid Grid.Row="1" Margin="8,4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="192"/>
+                <ColumnDefinition Width="3*"/>
+            </Grid.ColumnDefinitions>
+
+            <StackPanel>
+                <GroupBox Header="Device">
+                    <StackPanel>
+                        <!-- Which interface is connected, matching the WinForms Device box. -->
+                        <TextBlock Text="{Binding DeviceDescription}" TextWrapping="Wrap" FontSize="11"
+                                   Opacity="0.8" Margin="0,0,0,5"/>
+                        <Button Content="_Select Device"
+                                Command="{Binding SelectDeviceCommand}"
+                                CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"
+                                HorizontalAlignment="Stretch"
+                                Margin="0,0,0,5"/>
+                        <Button Content="Re-_Initialize Device"
+                                Command="{Binding ReInitializeDeviceCommand}"
+                                HorizontalAlignment="Stretch"
+                                Margin="0,0,0,5"/>
+                    </StackPanel>
+                </GroupBox>
+                <GroupBox Header="File">
+                    <StackPanel>
+                        <Button Content="_Load File..."         Command="{Binding LoadFileCommand}"  HorizontalAlignment="Stretch" Margin="0,0,0,5"/>
+                        <Button Content="_Save File..."         Command="{Binding SaveFileCommand}"  HorizontalAlignment="Stretch" Margin="0,0,0,5"/>
+                        <Button Content="E_xport Bin..."        Command="{Binding ExportBinCommand}" HorizontalAlignment="Stretch" Margin="0,0,0,5"/>
+                        <TextBlock Text="{Binding LoadedFileText}" TextWrapping="Wrap" FontSize="11" Opacity="0.8" Margin="0,2,0,0"/>
+                    </StackPanel>
+                </GroupBox>
+                <GroupBox Header="Operations" Grid.Row="1" VerticalAlignment="Center">
+                    <StackPanel>
+                        <!-- Enablement is owned by each command's CanExecute: Read/Read Properties need a
+                             connected device (CanStartOperation); Write/Verify additionally need a loaded
+                             document (CanWriteDocument). Write offers the write types the detected PCM
+                             supports, test write among them. -->
+                        <Button Content="Read _Properties"      Command="{Binding ReadPropertiesCommand}"   HorizontalAlignment="Stretch" Margin="0,0,0,5"/>
+                        <Button Content="Read P_CM"             Command="{Binding ReadPCMCommand}"          HorizontalAlignment="Stretch" Margin="0,0,0,5"/>
+                        <Button Content="_Write PCM"            Command="{Binding WritePCMCommand}"         HorizontalAlignment="Stretch" Margin="0,0,0,5"/>
+                        <Button Content="_Verify PCM"           Command="{Binding VerifyPCMCommand}"        HorizontalAlignment="Stretch" Margin="0,0,0,5"/>
+                    </StackPanel>
+                </GroupBox>
+                <GroupBox Header="Kernel" Grid.Row="2">
+                    <StackPanel>
+                        <!-- Halt is a normal operation (CanStartOperation); Cancel is the opposite - its
+                             CanExecute is IsOperationRunning, so it is enabled only while one is running. -->
+                        <Button Content="_Halt Running Kernel"  Command="{Binding HaltRunningKernelCommand}" HorizontalAlignment="Stretch" Margin="0,0,0,5"/>
+                        <Button Content="_Cancel"               Command="{Binding CancelCurrentCommand}"     HorizontalAlignment="Stretch" Margin="0,0,0,5"/>
+                    </StackPanel>
+                </GroupBox>
+            </StackPanel>
+            
+            <TabControl x:Name="MainTabControl" Grid.Column="1" Margin="8,0,0,0"
+                        SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
+                <TabItem Header="Results">
+                    <ListBox x:Name="ResultsLogList" Style="{StaticResource LogListStyle}"
+                             ItemsSource="{Binding ResultsLog}"/>
+                </TabItem>
+                <TabItem Header="Help">
+                    <WebBrowser x:Name="HelpWebBrowser"/>
+                </TabItem>
+                <TabItem Header="Credits">
+                    <WebBrowser x:Name="CreditsWebBrowser"/>
+                </TabItem>
+                <TabItem Header="Debug">
+                    <ListBox x:Name="DebugLogList" Style="{StaticResource LogListStyle}"
+                             ItemsSource="{Binding DebugLog}"/>
+                </TabItem>
+                <!-- Last so the Results (0) and Debug (3) indexes the copy buttons key off are stable.
+                     Collapsed until Tools > Bus Monitor is used; WinForms adds its tab page on demand
+                     for the same effect. -->
+                <TabItem Header="Bus Monitor"
+                         Visibility="{Binding IsBusMonitorVisible, Converter={StaticResource BooleanToVisibility}}">
+                    <views:BusMonitorView DataContext="{Binding BusMonitor}"/>
+                </TabItem>
+            </TabControl>
+
+            <Button Grid.Column="1" Style="{StaticResource CopyButtonStyle}" Command="{Binding CopyLogCommand}"
+                    CommandParameter="{Binding ResultsLog}"
+                    Visibility="{Binding SelectedIndex, ElementName=MainTabControl, Converter={StaticResource TabIndexToVisibility}, ConverterParameter=0}"/>
+            <Button Grid.Column="1" Style="{StaticResource CopyButtonStyle}" Command="{Binding CopyLogCommand}"
+                    CommandParameter="{Binding DebugLog}"
+                    Visibility="{Binding SelectedIndex, ElementName=MainTabControl, Converter={StaticResource TabIndexToVisibility}, ConverterParameter=3}"/>
+        </Grid>
+        
+        <StatusBar Grid.Row="2" HorizontalContentAlignment="Stretch">
+            <StatusBar.ItemsPanel>
+                <ItemsPanelTemplate>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                    </Grid>
+                </ItemsPanelTemplate>
+            </StatusBar.ItemsPanel>
+
+            <StatusBarItem Grid.Column="0" HorizontalAlignment="Stretch">
+                <TextBlock x:Name="ActivityTextBlock" Text="{Binding StatusText}" HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+            </StatusBarItem>
+
+            <StatusBarItem Grid.Column="1" HorizontalAlignment="Right">
+                <StackPanel Orientation="Horizontal"
+                            Visibility="{Binding IsOperationRunning, Converter={StaticResource BooleanToVisibilityConverter}}">
+                    <TextBlock x:Name="RetryCountTextBlock" Text="{Binding RetryCount, StringFormat={}{0:Retries: 0}}" VerticalAlignment="Center"
+                               Visibility="{Binding RetryCount, Converter={StaticResource GreaterThanZeroToVisibility}}"/>
+                    <Separator Margin="10,0"/>
+
+                    <TextBlock x:Name="KbpsTextBlock" Text="{Binding TransferRate, StringFormat={}{0:0.00} Kbps}" VerticalAlignment="Center"
+                               Visibility="{Binding TransferRate, Converter={StaticResource GreaterThanZeroToVisibility}}"/>
+                    <Separator Margin="10,0"/>
+
+                    <ProgressBar x:Name="ProgressBar" Value="{Binding ProgressPercent}" Maximum="100" Width="150" Height="14" VerticalAlignment="Center"
+                                 Visibility="{Binding ProgressPercent, Converter={StaticResource GreaterThanZeroToVisibility}}"/>
+
+                    <TextBlock x:Name="ProgressBarPercentTextBlock" Text="{Binding ProgressPercent, StringFormat={}{0:0}%}" Margin="6,0" VerticalAlignment="Center"
+                               Visibility="{Binding ProgressPercent, Converter={StaticResource GreaterThanZeroToVisibility}}"/>
+                    <Separator Margin="10,0"/>
+
+                    <TextBlock x:Name="TimeRemainingTextBlock" Text="{Binding TimeRemaining}" VerticalAlignment="Center" Margin="0,0,5,0"
+                               Visibility="{Binding TimeRemaining, Converter={StaticResource GreaterThanZeroToVisibility}}"/>
+                </StackPanel>
+            </StatusBarItem>
+        </StatusBar>
+    </Grid>
+</Window>

@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <Platforms>AnyCPU;x86</Platforms>
+
+    <!--
+      x86 to match the app under test. PcmHacking.UnoUI pins itself to 32-bit so the process can load
+      32-bit J2534 driver DLLs, which makes its assemblies x86; an MSIL test project referencing them
+      raised MSB3270 about the architecture mismatch.
+
+      Suppressing that would have been wrong: an x86 assembly cannot be loaded into a 64-bit host, so
+      the warning describes a real failure mode rather than a false alarm. Matching the architecture
+      removes the mismatch instead of hiding it. Verified: the tests pass under -p:Platform=x86.
+    -->
+    <PlatformTarget>x86</PlatformTarget>
+
+    <!-- Inherited through PcmHacking.UnoUI; see the explanation in that project file. -->
+    <NoWarn>$(NoWarn);NU1702</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FluentAssertions" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="NUnit" />
+    <PackageReference Include="NUnit3TestAdapter" />
+    <PackageReference Include="coverlet.collector">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="GitHubActionsTestLogger">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="Tmds.DBus" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\PcmHacking.UnoUI\PcmHacking.UnoUI.csproj" />
+  </ItemGroup>
+</Project>

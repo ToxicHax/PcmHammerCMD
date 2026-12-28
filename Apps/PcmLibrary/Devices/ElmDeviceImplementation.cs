@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -26,17 +27,17 @@ namespace PcmHacking
 
         public TimeoutScenario TimeoutScenario { get; set; }
 
-        protected readonly Action<Message> enqueue;
+        protected readonly Action<Message>? enqueue;
 
-        protected readonly Func<int> getRecievedMessageCount;
+        protected readonly Func<int>? getRecievedMessageCount;
 
         /// <summary>
         /// Constructor.
         /// </summary>
         public ElmDeviceImplementation(
-            Action<Message> enqueue,
-            Func<int> getRecievedMessageCount,
-            IPort port, 
+            Action<Message>? enqueue,
+            Func<int>? getRecievedMessageCount,
+            IPort port,
             ILogger logger)
         {
             this.enqueue = enqueue;
@@ -104,7 +105,7 @@ namespace PcmHacking
         /// <summary>
         /// Get the time required for the given scenario.
         /// </summary>
-        public virtual int GetTimeoutMilliseconds(TimeoutScenario scenario, VpwSpeed speed)
+        public virtual int GetTimeoutMilliseconds(TimeoutScenario scenario, VPWSpeed speed)
         {
             // This base class is only instantiated for device-independent initialization.
             return 250;
@@ -137,6 +138,44 @@ namespace PcmHacking
             throw new NotImplementedException("This is only implemented by derived classes.");
         }
 
+        public virtual Task<byte?> ReadBroadcastState(byte command)
+        {
+            throw new NotImplementedException("This is only implemented by derived classes.");
+        }
+
+        /// <summary>
+        /// Find a header+command in a monitor-mode dump and return the byte that follows it. Null when
+        /// the header is absent, or present with nothing after it.
+        /// </summary>
+        protected static byte? FindBroadcastState(string monitorResponse, byte command)
+        {
+            string header = $"{Priority.Physical0:X2}{DeviceId.Tool:X2}{DeviceId.Pcm:X2}{command:X2}";
+            int index = monitorResponse.IndexOf(header, StringComparison.OrdinalIgnoreCase);
+            if (index < 0)
+            {
+                return null;
+            }
+
+            // Monitor output may or may not space out the bytes, so take the next two hex digits
+            // wherever they fall rather than assuming a fixed offset.
+            var digits = new StringBuilder(2);
+            for (int i = index + header.Length; i < monitorResponse.Length && digits.Length < 2; i++)
+            {
+                char c = monitorResponse[i];
+                if (Uri.IsHexDigit(c))
+                {
+                    digits.Append(c);
+                }
+                else if (c != ' ')
+                {
+                    break;
+                }
+            }
+
+            return digits.Length == 2
+                ? Convert.ToByte(digits.ToString(), 16)
+                : (byte?)null;
+        }
         /// <summary>
         /// Send a request in string form, wait for a response (for init)
         /// </summary>
@@ -157,6 +196,17 @@ namespace PcmHacking
             catch (TimeoutException)
             {
                 return string.Empty;
+            }
+        }
+
+        public async Task SendNoReply(string message)
+        {
+            try
+            {
+                await this.Port.Send(Encoding.ASCII.GetBytes(message + " \r"));
+            }
+            catch {
+                throw new IOException("Failed to send message: " + message);
             }
         }
 
@@ -200,8 +250,12 @@ namespace PcmHacking
 
             for (int i = 0; i < maxPayload; i++)
             {
-                // Receive a single byte.
-                await this.Port.Receive(b, 0, 1);
+                // Receive a single byte. Ports report their read timeout as a zero-byte read; retrying
+                // would turn one quiet adapter into thousands of back-to-back timeouts.
+                if (await this.Port.Receive(b, 0, 1) == 0)
+                {
+                    throw new TimeoutException("Timed out waiting for the ELM/STN prompt.");
+                }
 
                 // Is it the prompt '>'.
                 if (b[0] == '>')
@@ -270,6 +324,7 @@ namespace PcmHacking
             // We sent successfully, but the PCM didn't reply immediately.
             if (rawResponse == "NO DATA")
             {
+                this.Logger.AddDebugMessage("NO DATA in response to " + context + ".");
                 return true;
             }
 
@@ -290,7 +345,7 @@ namespace PcmHacking
                         this.Logger.AddDebugMessage("RX: " + deviceResponseBytes.ToHex());
 
                         Message response = new Message(deviceResponseBytes);
-                        this.enqueue(response);
+                        this.enqueue!(response);
                     }
 
                     return true;

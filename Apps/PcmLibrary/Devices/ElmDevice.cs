@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -12,7 +13,7 @@ namespace PcmHacking
     /// specific ELM device that is attached. After detecting the device is acts as a facade, with
     /// a device-specific class implementing device-specific functionality.
     /// </summary>
-    public class ElmDevice : SerialDevice
+    public class ElmDevice : SerialDevice, ICanTarget
     {
         /// <summary>
         /// Device type for use in the Device Picker dialog box, and for internal comparisons.
@@ -22,7 +23,7 @@ namespace PcmHacking
         /// <summary>
         /// This will be initalized after discovering which device is actually connected at the moment.
         /// </summary>
-        private ElmDeviceImplementation implementation = null;
+        private ElmDeviceImplementation? implementation = null;
 
         /// <summary>
         /// Constructor.
@@ -31,6 +32,82 @@ namespace PcmHacking
         {
             // So far, no ELM devices support this.
             this.SupportsSingleDpidLogging = false;
+        }
+
+        // ICanTarget: forwarded to the connected implementation. Only the ScanTool (STN) family is
+        // supprted for CAN in this application.
+        /// <summary>CAN id used when transmitting (tool to module).</summary>
+        public uint TxCanId
+        {
+            get => (this.implementation as ScanToolDeviceImplementation)?.TxCanId ?? CanId.PcmPhysicalRequest;
+            set { if (this.implementation is ScanToolDeviceImplementation scanTool) scanTool.TxCanId = value; }
+        }
+
+        /// <summary>CAN id accepted when receiving (module to tool).</summary>
+        public uint RxCanId
+        {
+            get => (this.implementation as ScanToolDeviceImplementation)?.RxCanId ?? CanId.PcmPhysicalResponse;
+            set { if (this.implementation is ScanToolDeviceImplementation scanTool) scanTool.RxCanId = value; }
+        }
+
+        /// <summary>ISO-TP addressing for transmitted frames.</summary>
+        public IsoTpAddressing TxAddressing { get; set; } = IsoTpAddressing.Normal;
+
+        /// <summary>ISO-TP addressing for received frames.</summary>
+        public IsoTpAddressing RxAddressing { get; set; } = IsoTpAddressing.Normal;
+
+        /// <summary>
+        /// The STN firmware owns the ISO-TP framing and this implementation never programs an
+        /// address extension (AT CEA), so extended-addressed conversations are not available here.
+        /// </summary>
+        public bool SupportsExtendedAddressing => false;
+
+        private BusProtocol currentProtocol = BusProtocol.VPW;
+
+        /// <summary>
+        /// The ScanTool (STN) family has a small CAN message buffer, so a kernel must be uploaded in
+        /// blocks of that size; other ELM-based devices use the default.
+        /// </summary>
+        public override int MaxCanKernelBlockSize =>
+            this.implementation is ScanToolDeviceImplementation ? ScanToolDeviceImplementation.CanMaxMessageSize : base.MaxCanKernelBlockSize;
+
+        /// <summary>
+        /// Select the bus the device communicates on. The ScanTool (STN) family also supports CAN
+        /// (native ISO 15765); other ELM-based devices (AllPro) are supported for VPW only.
+        /// </summary>
+        public override async Task<bool> SetProtocol(BusProtocol protocol)
+        {
+            // The catalog is the single source for the buses this device type offers (ObdLink / AllPro
+            // are VPW only). Gating here keeps the picker label and what the device accepts in step;
+            // re-enabling CAN is a one-line change in DeviceCatalog.SerialDevices.
+            if (!DeviceCatalog.Supports(ElmDevice.DeviceType, protocol))
+            {
+                return false;
+            }
+
+            if (this.implementation is ScanToolDeviceImplementation scanTool)
+            {
+                bool ok = await scanTool.SetBusProtocol(protocol);
+                if (ok)
+                {
+                    // The implementation's copy is protected, and the filter commands here are
+                    // VPW-only, so the facade keeps its own.
+                    this.currentProtocol = protocol;
+
+                    // The per-bus send/receive limits differ; keep the facade in step with the implementation.
+                    this.MaxSendSize = scanTool.MaxSendSize;
+                    this.MaxReceiveSize = scanTool.MaxReceiveSize;
+                    this.Supports4X = scanTool.Supports4X;
+
+                    // Selecting a protocol (STP) resets the STN's request timeout to that bus's
+                    // default, so force the next SetTimeout to re-apply our value rather than skip it
+                    // as unchanged.
+                    this.currentTimeoutScenario = TimeoutScenario.Undefined;
+                }
+                return ok;
+            }
+
+            return protocol == BusProtocol.VPW;
         }
 
         /// <summary>
@@ -68,7 +145,7 @@ namespace PcmHacking
                 }
 
                 AllProDeviceImplementation allProDevice = new AllProDeviceImplementation(
-                    this.Enqueue, 
+                    message => this.Enqueue(message),
                     () => this.ReceivedMessageCount,
                     this.Port, 
                     this.Logger);
@@ -80,7 +157,7 @@ namespace PcmHacking
                 else
                 {
                     ScanToolDeviceImplementation scanToolDevice = new ScanToolDeviceImplementation(
-                        this.Enqueue,
+                        message => this.Enqueue(message),
                         () => this.ReceivedMessageCount,
                         this.Port,
                         this.Logger);
@@ -91,6 +168,14 @@ namespace PcmHacking
                     }
                 }
 
+                // Neither the AllPro nor the ScanTool implementation recognized the hardware.
+                // Report it cleanly instead of falling through to a NullReferenceException below.
+                if (this.implementation == null)
+                {
+                    this.Logger.AddUserMessage("No supported ELM-based device found on this port.");
+                    return false;
+                }
+
                 // These are shared by all ELM-based devices.
                 if (!await this.implementation.SendAndVerify("AT AL", "OK") ||               // Allow Long packets
                     !await this.implementation.SendAndVerify("AT SP2", "OK") ||              // Set Protocol 2 (VPW)
@@ -99,7 +184,7 @@ namespace PcmHacking
                     !await this.implementation.SendAndVerify("AT AT0", "OK") ||              // Disable adaptive timeouts
                     !await this.implementation.SendAndVerify("AT SR " + DeviceId.Tool.ToString("X2"), "OK") || // Set receive filter to this tool ID
                     !await this.implementation.SendAndVerify("AT H1", "OK") ||               // Send headers
-                    !await this.implementation.SendAndVerify("AT ST 20", "OK")               // Set timeout (will be adjusted later, too)                 
+                    !await this.implementation.SendAndVerify("AT ST 20", "OK")               // Set timeout (will be adjusted later, too)
                     )
                 {
                     return false;
@@ -131,6 +216,10 @@ namespace PcmHacking
         /// </summary>
         public override async Task<TimeoutScenario> SetTimeout(TimeoutScenario scenario)
         {
+            if(this.implementation == null)
+            {
+                return TimeoutScenario.Undefined;
+            }
             if (this.currentTimeoutScenario == scenario)
             {
                 return this.currentTimeoutScenario;
@@ -173,7 +262,7 @@ namespace PcmHacking
         /// </summary>
         public override async Task<bool> SendMessage(Message message)
         {
-            return await this.implementation.SendMessage(message);
+            return await this.implementation!.SendMessage(message);
         }
 
         /// <summary>
@@ -182,7 +271,7 @@ namespace PcmHacking
         /// <returns></returns>
         protected override async Task Receive()
         {
-            await this.implementation.Receive();
+            await this.implementation!.Receive();
         }
 
         /// <summary>
@@ -191,18 +280,18 @@ namespace PcmHacking
         /// <remarks>
         /// The caller must also tell the PCM to switch speeds
         /// </remarks>
-        protected override async Task<bool> SetVpwSpeedInternal(VpwSpeed newSpeed)
+        protected override async Task<bool> SetVPWSpeedInternal(VPWSpeed newSpeed)
         {
-            if (newSpeed == VpwSpeed.Standard)
+            if (newSpeed == VPWSpeed.Standard)
             {
                 this.Logger.AddDebugMessage("AllPro setting VPW 1X");
-                if (!await this.implementation.SendAndVerify("AT VPW1", "OK"))
+                if (!await this.implementation!.SendAndVerify("AT VPW1", "OK"))
                     return false;
             }
             else
             {
                 this.Logger.AddDebugMessage("AllPro setting VPW 4X");
-                if (!await this.implementation.SendAndVerify("AT VPW4", "OK"))
+                if (!await this.implementation!.SendAndVerify("AT VPW4", "OK"))
                     return false;
             }
 
@@ -215,6 +304,58 @@ namespace PcmHacking
         public override void ClearMessageBuffer()
         {
             this.Port.DiscardBuffers();
+        }
+
+        public override Task<byte?> ReadBroadcastState(byte command)
+        {
+            return this.implementation?.ReadBroadcastState(command) ?? Task.FromResult<byte?>(null);
+        }
+
+        /// <summary>
+        /// Install receive filters, using the one byte an ELM-based device can filter on.
+        /// </summary>
+        /// <remarks>
+        /// These devices filter by receive address, so a set asking for one destination becomes
+        /// AT SR. A set asking for more than one cannot be expressed that way, so auto-receive goes
+        /// back on (AT AR) and the device delivers what the request implies - wider than asked for,
+        /// which costs the caller some traffic to skip past but never hides a reply.
+        /// </remarks>
+        public override async Task<bool> SetBusFilters(IReadOnlyList<BusFilter> filters)
+        {
+            if (this.implementation == null || this.currentProtocol != BusProtocol.VPW)
+            {
+                return false;
+            }
+
+            if (BusFilters.TryGetDestinations(filters, out IReadOnlyList<byte> destinations) &&
+                destinations.Count == 1)
+            {
+                this.Logger.AddDebugMessage($"ELM filter: receive address {destinations[0]:X2}");
+                return await this.implementation.SendAndVerify(
+                    "AT SR " + destinations[0].ToString("X2"), "OK");
+            }
+
+            // Not the same as passing everything: the device decides from the request what to
+            // deliver. It is the widest setting available without giving up transmitting.
+            this.Logger.AddDebugMessage("ELM filter: auto receive");
+            return await this.implementation.SendAndVerify("AT AR", "OK");
+        }
+
+        public override Task<bool> RestoreBusFilters()
+        {
+            return this.currentProtocol == BusProtocol.VPW
+                ? this.SetBusFilters(BusFilters.VPW)
+                : Task.FromResult(true);
+        }
+
+        public override async Task<bool> CheckDeviceConnection()
+        {
+            string elmID = await this.implementation!.SendRequest("AT I");                // Identify (ELM)
+            if (elmID != "?" || !string.IsNullOrEmpty(elmID))
+            {
+                return true;
+            }
+            return false;
         }
     }
 }

@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -22,20 +23,33 @@ namespace PcmHacking
         private byte firstByte;
         private bool physical;
         private byte modeByte;
-        private string modeName;
+        private string modeName = null!;
         private byte readWriteBlockId;
-        private string readWriteBlockName;
-        private string header;
-        private string destination;
-        private string sender;
-        private string crcMessage;
+        private string readWriteBlockName = null!;
+        private string header = null!;
+        private string destination = null!;
+        private string sender = null!;
+        private string crcMessage = null!;
         ILogger logger;
 
-        private byte[] responseBuffer;
+        private byte[]? responseBuffer;
+
+        /// <summary>Simulated flash contents, so a read returns data instead of nothing.</summary>
+        private readonly byte[] pcmData;
+
+        /// <summary>Set once a kernel has been uploaded and started; mode 0x20 returns to normal mode.</summary>
+        private bool switchedToKernel;
 
         public MockPcm(ILogger logger)
         {
             this.logger = logger;
+
+            // 512 KiB of erased flash, which is what a P01 reads back as.
+            this.pcmData = new byte[512 * 1024];
+            for (int index = 0; index < this.pcmData.Length; index++)
+            {
+                this.pcmData[index] = 0xEE;
+            }
         }
 
         /// <summary>
@@ -56,7 +70,7 @@ namespace PcmHacking
         /// </summary>
         /// <remarks>
         /// One could argue that this makes thing unnecessarily complicated.
-        /// However, we already had this code, as part of the VpwDecoder app...
+        /// However, we already had this code, as part of the VPWDecoder app...
         /// </remarks>
         public void Push(byte value)
         {
@@ -124,7 +138,7 @@ namespace PcmHacking
             }
 
             // TODO: re-order the placeholders and parameters.
-            this.logger.AddDebugMessage(
+            logger.AddDebugMessage(
                 string.Format(
                     "Mock PCM Received: {4} ({0}), {1,-40} {5,-50} {2}  {3}",
                     this.header, // 0
@@ -133,6 +147,12 @@ namespace PcmHacking
                     string.Empty, // 3
                     this.firstByte.ToString("X2"), // 4
                     this.modeName)); // 5
+
+            if (this.modeByte == 0x20)
+            {
+                // Return to normal mode; any uploaded kernel is no longer running.
+                this.switchedToKernel = false;
+            }
 
             if (this.modeByte == 0x27)
             {
@@ -146,6 +166,73 @@ namespace PcmHacking
                     // For now we'll just return a 'success' response every time.
                     this.responseBuffer = new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, 0x67, 0x02, 0x34 };
                 }
+            }
+            else if (this.modeByte == 0x34)
+            {
+                logger.AddDebugMessage("Mock PCM: Received Mode 0x34 Request Download. Allocating mock kernel allocation space...");
+
+                // Construct standard J1850 VPW Mode 0x74 positive response frame
+                // Priority.Physical0 (0x6C), Target (0xF0), Source (0x10), Mode 0x74 success byte, Sub-Status (0x00)
+                List<byte> response = new List<byte>();
+                response.AddRange(new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, 0x74, 0x00 });
+
+                // Calculate message checksum using the simulation's built-in CRC loops
+                this.crc = 0xFF;
+                for (int index = 0; index < response.Count; index++)
+                {
+                    this.Crc(response[index]);
+                }
+                response.Add(this.GetCrc());
+
+                this.responseBuffer = response.ToArray();
+            }
+            else if (this.modeByte == 0x35)
+            {
+                // Read block: answer with the requested length from the simulated flash, as a block
+                // message with the two-byte block checksum the reader validates.
+                if (this.payload[0] == 0x01)
+                {
+                    logger.AddDebugMessage("Mock PCM: Received Mode 0x35 Read Block.");
+
+                    byte[] blockHeader = new byte[] { Priority.Block, DeviceId.Tool, DeviceId.Pcm, 0x36 };
+                    int length = (this.payload[1] << 8) | this.payload[2];
+                    byte[] response = new byte[blockHeader.Length + this.payload.Count + length + 2];
+
+                    Buffer.BlockCopy(blockHeader, 0, response, 0, blockHeader.Length);
+                    Buffer.BlockCopy(this.payload.ToArray(), 0, response, blockHeader.Length, this.payload.Count);
+                    Buffer.BlockCopy(this.pcmData, 0, response, blockHeader.Length + this.payload.Count, length);
+
+                    UInt16 blockSum = VPWUtilities.CalcBlockChecksum(response);
+                    response[response.Length - 2] = (byte)(blockSum >> 8);
+                    response[response.Length - 1] = (byte)(blockSum & 0xFF);
+
+                    this.responseBuffer = response;
+                }
+            }
+            else if (this.modeByte == 0x36)
+            {
+                logger.AddDebugMessage("Mock PCM: Received Mode 0x36 Block Transfer. Confirming payload chunk...");
+
+                // 0x80 marks the final block of a kernel upload, after which the kernel is running.
+                if (this.payload.Count > 0 && this.payload[0] == 0x80)
+                {
+                    this.switchedToKernel = true;
+                }
+
+                // Construct a standard J1850 VPW Mode 0x76 positive block response frame
+                // Priority.Physical0 (0x6C), Target (0xF0), Source (0x10), Mode 0x76 success byte, Sub-Status (0x00)
+                List<byte> response = new List<byte>();
+                response.AddRange(new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, 0x76, 0x00 });
+
+                // Calculate message checksum using the simulation's built-in CRC loop
+                this.crc = 0xFF;
+                for (int index = 0; index < response.Count; index++)
+                {
+                    this.Crc(response[index]);
+                }
+                response.Add(this.GetCrc());
+
+                this.responseBuffer = response.ToArray();
             }
             else if (this.modeByte == 0x3C)
             {
@@ -221,6 +308,46 @@ namespace PcmHacking
                 response.Add(this.GetCrc());
 
                 this.responseBuffer = response.ToArray();
+            }
+            else if (this.modeByte == 0x3D)
+            {
+                logger.AddDebugMessage("Mock PCM: Received Mode 0x3D Kernel Command, sub-mode " + this.payload[0].ToString("X2"));
+
+                switch (this.payload[0])
+                {
+                    case 0x00:
+                        // Kernel version. Only answer once a kernel has actually been uploaded, so the
+                        // caller's "is a kernel running?" probe behaves like real hardware.
+                        this.responseBuffer = this.switchedToKernel
+                            ? new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, 0x7D, 0x00, 0x82, 0x40, 0x02, 0x01 }
+                            : new byte[] { 0x6C, 0xF0, 0x10, 0x7D, 0x00, 0x4A };
+                        break;
+
+                    case 0x01:
+                        this.responseBuffer = new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, 0x7D, 0x01, 0x00, 0x89, 0x44, 0x71 };
+                        break;
+
+                    case 0x03:
+                        this.responseBuffer = new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, 0x7D, 0x03, 0x00, 0xBA, 0x57, 0xBC };
+                        break;
+
+                    default:
+                        this.responseBuffer = new byte[] { 0x6C, 0xF0, 0x10, 0x7D, 0x00, 0x4A };
+                        break;
+                }
+            }
+            else if (modeByte == Mode.GetPid)
+            {
+                if ((payload[0] == 0x11) && (payload[1] == 0x41))
+                {
+                    // PID 0x1141 = voltage
+                    this.responseBuffer = new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, Mode.GetPid + Mode.Response, payload[0], payload[1], 0x80 };
+                }
+                else
+                {
+                    // Any other PID will return 0x8080.
+                    this.responseBuffer = new byte[] { Priority.Physical0, DeviceId.Tool, DeviceId.Pcm, Mode.GetPid + Mode.Response, payload[0], payload[1], 0x80, 0x80 };
+                }
             }
         }
 

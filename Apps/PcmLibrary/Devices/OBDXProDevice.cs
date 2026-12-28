@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -13,7 +14,7 @@ namespace PcmHacking
     /// This class encapsulates all code that is unique to the DVI interface.
     /// </summary>
     /// 
-    public class OBDXProDevice : SerialDevice
+    public class OBDXProDevice : SerialDevice, ICanTarget, ICanChannel
     {
         //Supported tools:
         //OBDX Pro VT v3- VPW only with USB, Wifi, BT, BLE
@@ -26,7 +27,57 @@ namespace PcmHacking
 
         // This default is probably excessive but it should always be
         // overwritten by a call to SetTimeout before use anyhow.
-        private VpwSpeed vpwSpeed = VpwSpeed.Standard;
+        private VPWSpeed vpwSpeed = VPWSpeed.Standard;
+
+        /// <summary>Bytes to strip from the front of each received network frame (4 = CAN ID prefix in CAN mode).</summary>
+        protected int CanIdPrefixLength = 0;
+
+        /// <summary>Current bus protocol; drives send/receive formatting for this device.</summary>
+        protected BusProtocol CurrentProtocol { get; private set; } = BusProtocol.VPW;
+
+        /// <summary>True if the connected tool reports HS CAN support.</summary>
+        protected bool CanSupported = false;
+
+        // CAN target addresses. Default to the standard OBD2 PCM IDs (from the shared CanId
+        // constants), but are settable so the command layer can address a different module or ID.
+        /// <summary>CAN ID used when transmitting (tool to target).</summary>
+        public uint TxCanId { get; set; } = CanId.PcmPhysicalRequest;
+
+        /// <summary>CAN ID accepted when receiving (target to tool).</summary>
+        public uint RxCanId { get; set; } = CanId.PcmPhysicalResponse;
+
+        /// <summary>ISO-TP addressing for transmitted frames.</summary>
+        public IsoTpAddressing TxAddressing { get; set; } = IsoTpAddressing.Normal;
+
+        /// <summary>ISO-TP addressing for received frames.</summary>
+        public IsoTpAddressing RxAddressing { get; set; } = IsoTpAddressing.Normal;
+
+        /// <summary>
+        /// Only on the software-ISO-TP path: in native mode the firmware owns the framing and offers
+        /// no way to set an address extension.
+        /// </summary>
+        public bool SupportsExtendedAddressing => UseSoftwareIsoTpForCan;
+
+        /// <summary>No-progress wait the ISO-TP transport applies on the software-ISO-TP path.</summary>
+        public int ReceiveTimeoutMilliseconds => this.GetReceiveTimeout();
+
+        // Build-time choice of how CAN ISO-TP is done on this device. Not a UI/runtime setting -
+        // flip this one constant and rebuild.
+        //   false = NATIVE/hardware ISO-TP: the device firmware reassembles and handles flow control
+        //           (a FLOW filter). More efficient; this is the default.
+        //   true  = SOFTWARE ISO-TP: a PASS filter delivers raw CAN frames and IsoTpTransport does
+        //           the framing. Use for testing, or as a workaround if a firmware ISO-TP bug
+        //           resurfaces (some firmware leaves a stray ISO-TP pad byte on reassembled blocks).
+        // Either way the device still filters in hardware to the target's response CAN id.
+        private static readonly bool UseSoftwareIsoTpForCan = false;
+
+        private readonly IsoTpTransport isoTp;
+        private bool softwareIsoTp = false;
+
+        // Raw CAN frames read off the serial stream while in software ISO-TP mode, awaiting the
+        // transport. Buffered (not enqueued as device messages) so a frame that arrives during a
+        // send's TX-ack wait is not lost to the receive path.
+        private readonly Queue<(uint id, byte[] data)> pendingRawCanFrames = new Queue<(uint id, byte[] data)>();
 
         //ELM Command Set
         //To be put in, not really needed if using DVI command set
@@ -89,6 +140,7 @@ namespace PcmHacking
 
         public OBDXProDevice(IPort port, ILogger logger) : base(port, logger)
         {
+            this.isoTp = new IsoTpTransport(this);
             this.MaxSendSize = 4096 + 10 + 2;    // packets up to 4112 but we want 4096 byte data blocks
             this.MaxReceiveSize = 4096 + 10 + 2; // with 10 byte header and 2 byte block checksum
             this.Supports4X = true;
@@ -114,9 +166,8 @@ namespace PcmHacking
             configuration.Timeout = 1000;
             await this.Port.OpenAsync(configuration);
             System.Threading.Thread.Sleep(200);
-          // await Task.Delay(200);
 
-            ////Reset scantool - ensures starts at ELM protocol
+            //Reset scantool - ensures starts at ELM protocol
             bool Status = await ResetDevice();
             if (Status == false)
             {
@@ -133,6 +184,10 @@ namespace PcmHacking
                 this.Logger.AddUserMessage("Unable to get DVI device details.");
                 return false;
             }
+
+            //Detect HS CAN support
+            this.CanSupported = await QueryCanSupported();
+            this.Logger.AddDebugMessage("HS CAN supported: " + this.CanSupported);
 
 
             //Read voltage
@@ -191,7 +246,7 @@ namespace PcmHacking
                 await Task.Delay(50);
             }
 
-            return Response.Create(ResponseStatus.Timeout, (Message)null);
+            return Response.Create(ResponseStatus.Timeout, (Message)null!);
         }
 
         /// <summary>
@@ -254,7 +309,7 @@ namespace PcmHacking
                 if (Chk == false)
                 {
                     this.Logger.AddDebugMessage("Timeout.. no data present A");
-                    return Response.Create(ResponseStatus.Timeout, (Message)null);
+                    return Response.Create(ResponseStatus.Timeout, (Message)null!);
                 }
 
                 //get first byte for command
@@ -263,7 +318,7 @@ namespace PcmHacking
             catch (Exception) // timeout exception - log no data, return error.
             {
                 this.Logger.AddDebugMessage("No Data");
-                return Response.Create(ResponseStatus.Timeout, (Message)null);
+                return Response.Create(ResponseStatus.Timeout, (Message)null!);
             }
 
 
@@ -279,7 +334,7 @@ namespace PcmHacking
                         if (Chk == false)
                         {
                             this.Logger.AddDebugMessage("Timeout.. no data present B");
-                            return Response.Create(ResponseStatus.Timeout, (Message)null);
+                            return Response.Create(ResponseStatus.Timeout, (Message)null!);
                         }
                         await this.Port.Receive(timestampbuf, i, 1);
                     }
@@ -291,7 +346,7 @@ namespace PcmHacking
                     if (Chk == false)
                     {
                         this.Logger.AddDebugMessage("Timeout.. no data present C");
-                        return Response.Create(ResponseStatus.Timeout, (Message)null);
+                        return Response.Create(ResponseStatus.Timeout, (Message)null!);
                     }
                     await this.Port.Receive(rx, 1, 1);
                     Length = rx[1];
@@ -303,7 +358,7 @@ namespace PcmHacking
                     if (Chk == false)
                     {
                         this.Logger.AddDebugMessage("Timeout.. no data present D");
-                        return Response.Create(ResponseStatus.Timeout, (Message)null);
+                        return Response.Create(ResponseStatus.Timeout, (Message)null!);
                     }
                     await this.Port.Receive(rx, 1, 2);
                     Length = (ushort)((ushort)(rx[1] * 0x100) + rx[2]);
@@ -316,7 +371,7 @@ namespace PcmHacking
                 if (Chk == false)
                 {
                     this.Logger.AddDebugMessage("Timeout.. no data present E");
-                    return Response.Create(ResponseStatus.Timeout, (Message)null);
+                    return Response.Create(ResponseStatus.Timeout, (Message)null!);
                 }
                 await this.Port.Receive(rx, 1, 1);
                 Length = rx[1];
@@ -327,7 +382,7 @@ namespace PcmHacking
             if (Chk == false)
             {
                 this.Logger.AddDebugMessage("Timeout.. no data present F");
-                return Response.Create(ResponseStatus.Timeout, (Message)null);
+                return Response.Create(ResponseStatus.Timeout, (Message)null!);
             }
 
             int bytes;
@@ -338,7 +393,7 @@ namespace PcmHacking
             if (bytes <= 0)
             {
                 this.Logger.AddDebugMessage("Failed reading " + Length + " byte packet");
-                return Response.Create(ResponseStatus.Error, (Message)null);
+                return Response.Create(ResponseStatus.Error, (Message)null!);
             }
             //should have entire frame now
             //verify checksum correct
@@ -360,7 +415,7 @@ namespace PcmHacking
             {
                 this.Logger.AddDebugMessage("Total Length Data=" + Length + " RX: " + receive.ToHex());
                 this.Logger.AddDebugMessage("Checksum error on received message.");
-                return null;
+                return Response.Create(ResponseStatus.Error, (Message)null!);
             }
 
             // this.Logger.AddDebugMessage("Total Length Data=" + Length + " RX: " + receive.ToHex());
@@ -370,11 +425,74 @@ namespace PcmHacking
                 //network frames //Strip header and checksum
                 byte[] StrippedFrame = new byte[Length];
                 Buffer.BlockCopy(receive, 2 + offset, StrippedFrame, 0, Length);
-                this.Enqueue(new Message(StrippedFrame, timestampmicro, 0));
 
-                // This can be useful for debugging, but is generally too noisy.
-                // this.Logger.AddDebugMessage("RX: " + StrippedFrame.ToHex());
-                return null;
+                // Software ISO-TP: each network frame is one raw CAN frame [4-byte id][data]. Buffer
+                // (id, data) for ReceiveCanFrame rather than stripping/enqueuing; the transport
+                // reassembles. Return UnexpectedResponse so a send's TX-ack wait keeps looking.
+                if (this.softwareIsoTp)
+                {
+                    if (StrippedFrame.Length >= 4)
+                    {
+                        uint id = (uint)((StrippedFrame[0] << 24) | (StrippedFrame[1] << 16) | (StrippedFrame[2] << 8) | StrippedFrame[3]);
+                        byte[] data = new byte[StrippedFrame.Length - 4];
+                        Buffer.BlockCopy(StrippedFrame, 4, data, 0, data.Length);
+                        this.pendingRawCanFrames.Enqueue((id, data));
+                    }
+                    return Response.Create(ResponseStatus.UnexpectedResponse, (Message)null!);
+                }
+
+                // In CAN mode each network frame is prefixed with the 4-byte CAN ID; strip it so
+                // the rest of the stack sees the bare UDS/GMLAN payload (the device's native ISO-TP
+                // has already reassembled a whole payload for us).
+                byte[] frameToEnqueue = StrippedFrame;
+                if (this.CanIdPrefixLength > 0 && StrippedFrame.Length > this.CanIdPrefixLength)
+                {
+                    frameToEnqueue = new byte[StrippedFrame.Length - this.CanIdPrefixLength];
+                    Buffer.BlockCopy(StrippedFrame, this.CanIdPrefixLength, frameToEnqueue, 0, frameToEnqueue.Length);
+                }
+
+                // The device delivers the ISO-TP header along with the payload: a single frame as
+                // [0L][payload][padding to 8], and a reassembled multi-frame message as
+                // [1L][LL][payload]. Strip the header and keep exactly the declared length, which
+                // also drops the frame padding a short reply carries.
+                if (this.CurrentProtocol == BusProtocol.Can500k && frameToEnqueue.Length >= 2)
+                {
+                    int declaredLength = 0;
+                    int headerLength = 0;
+
+                    if ((frameToEnqueue[0] & 0xF0) == 0x00 && frameToEnqueue[0] > 0)
+                    {
+                        declaredLength = frameToEnqueue[0];
+                        headerLength = 1;
+                    }
+                    else if ((frameToEnqueue[0] & 0xF0) == 0x10)
+                    {
+                        declaredLength = ((frameToEnqueue[0] & 0x0F) << 8) | frameToEnqueue[1];
+                        headerLength = 2;
+                    }
+
+                    if (declaredLength > 0 && frameToEnqueue.Length >= headerLength + declaredLength)
+                    {
+                        byte[] unwrapped = new byte[declaredLength];
+                        Buffer.BlockCopy(frameToEnqueue, headerLength, unwrapped, 0, declaredLength);
+                        frameToEnqueue = unwrapped;
+                    }
+                }
+
+                // Native ISO-TP: report the reassembled CAN payload once, with its id; VPW keeps the
+                // generic "Received:" line. Off-conversation frames (filtered out) are not logged.
+                if (this.CurrentProtocol == BusProtocol.Can500k)
+                {
+                    if (this.Enqueue(new Message(frameToEnqueue, timestampmicro, 0), logReceived: false))
+                    {
+                        this.Logger.AddDebugMessage($"RX: {this.RxCanId:X3} {frameToEnqueue.ToHex()}");
+                    }
+                }
+                else
+                {
+                    this.Enqueue(new Message(frameToEnqueue, timestampmicro, 0));
+                }
+                return Response.Create(ResponseStatus.UnexpectedResponse, (Message)null!);
             }
             else if (receive[0] == 0x7F)
             {
@@ -454,6 +572,14 @@ namespace PcmHacking
 
         }
 
+        public override async Task<byte?> ReadBroadcastState(byte command)
+        {
+            this.ClearMessageQueue();
+            await this.ReadDVIPacket(200);
+            Message incoming = await ReceiveMessage();
+            return MatchBroadcast(incoming, command);
+        }
+
         /// <summary>
         /// Calc checksum for byte array for all messages to/from device
         /// </summary>
@@ -471,8 +597,18 @@ namespace PcmHacking
         /// <summary>
         /// Convert a Message to an DVI formatted transmit, and send to the interface
         /// </summary>
-        async private Task<Response<Message>> SendDVIPacket(Message message)
+        async private Task<Response<Message>> SendDVIPacket(Message message, bool logTx = true)
         {
+            // SerialDevice.Dispose sets Port to null, so a device disposed while an operation is in
+            // flight turned every later send into a bare NullReferenceException - including the
+            // cleanup that returns the PCM to normal mode, which then failed the same way.
+            IPort port = this.Port;
+            if (port == null)
+            {
+                this.Logger.AddUserMessage("The interface is closed; cannot send.");
+                return Response.Create(ResponseStatus.Error, message);
+            }
+
             int length = message.GetBytes().Length;
             byte[] RawPacket = message.GetBytes();
             byte[] SendPacket = new byte[length + 3];
@@ -496,23 +632,37 @@ namespace PcmHacking
             SendPacket[SendPacket.Length - 1] = CalcChecksum(SendPacket);
 
             //Send frame
-            await this.Port.Send(SendPacket);
+            await port.Send(SendPacket);
 
-            // Wait for confirmation of successful send
-            Response<Message> m = null;
+            // Wait for confirmation of successful send (the 0x20/0x21 TX acknowledgment).
+            //
+            // Received bus frames (0x08/0x09) arrive asynchronously on the same stream, so one
+            // can land between our send and its acknowledgment. ReadDVIPacket has already
+            // enqueued such a frame for the normal receive path and returned UnexpectedResponse;
+            // that is not a send failure, so we keep reading until the real ack (or a fault)
+            // arrives. Only genuine silence (Timeout) counts against the give-up budget.
+            Response<Message>? m = null;
+            int timeouts = 0;
 
-            for (int attempt = 0; attempt < 10; attempt++)
+            for (int reads = 0; reads < 64 && timeouts < 10; reads++)
             {
                 m = await ReadDVIPacket(500);
-                if (m != null)
+                if (m == null)
                 {
-                    if (m.Status == ResponseStatus.Timeout)
-                    {
-                        continue;
-                    }
-                    break;
+                    continue;
                 }
-            }            
+                if (m.Status == ResponseStatus.Timeout)
+                {
+                    timeouts++;
+                    continue;
+                }
+                if (m.Status == ResponseStatus.UnexpectedResponse)
+                {
+                    // Unsolicited inbound bus frame, already enqueued; keep waiting for the ack.
+                    continue;
+                }
+                break;
+            }
 
             if (m == null)
             {
@@ -526,12 +676,12 @@ namespace PcmHacking
                 byte[] Val = m.Value.GetBytes();
                 if (Val[0] == 0x20 && Val[2] == 0x00)
                 {
-                    this.Logger.AddDebugMessage("TX: " + message.ToString());
+                    if (logTx) this.Logger.AddDebugMessage("TX: " + message.ToString());
                     return Response.Create(ResponseStatus.Success, message);
                 }
                 else if (Val[0] == 0x21 && Val[2] == 0x00)
                 {
-                    this.Logger.AddDebugMessage("TX: " + message.ToString());
+                    if (logTx) this.Logger.AddDebugMessage("TX: " + message.ToString());
                     return Response.Create(ResponseStatus.Success, message);
                 }
                 else
@@ -561,6 +711,14 @@ namespace PcmHacking
             if (Status == false) return Response.Create(ResponseStatus.Error, false);
 
             return Response.Create(ResponseStatus.Success, true);
+        }
+
+        /// <summary>
+        /// Battery voltage from the interface, which works on any bus.
+        /// </summary>
+        public override async Task<Response<double>> ReadDeviceVoltage()
+        {
+            return await this.ReadVoltage();
         }
 
         async private Task<Response<double>> ReadVoltage()
@@ -593,8 +751,29 @@ namespace PcmHacking
         /// </summary>
         public override async Task<bool> SendMessage(Message message)
         {
-            //this.Logger.AddDebugMessage("Sendrequest called");
-            //  this.Logger.AddDebugMessage("TX: " + message.GetBytes().ToHex());
+            if (this.CurrentProtocol == BusProtocol.Can500k)
+            {
+                // Log the whole payload once, whether the device or IsoTpTransport does the framing.
+                byte[] uds = message.GetBytes();
+                this.Logger.AddDebugMessage($"TX: {this.TxCanId:X3} {uds.ToHex()}");
+
+                if (this.softwareIsoTp)
+                {
+                    // Software ISO-TP: the transport segments the payload and calls SendCanFrame per frame.
+                    return await this.isoTp.SendMessage(message);
+                }
+
+                // Native ISO-TP: prepend the 4-byte destination CAN ID; the device adds the framing.
+                byte[] withCanId = new byte[4 + uds.Length];
+                withCanId[0] = (byte)(this.TxCanId >> 24);
+                withCanId[1] = (byte)(this.TxCanId >> 16);
+                withCanId[2] = (byte)(this.TxCanId >> 8);
+                withCanId[3] = (byte)this.TxCanId;
+                Buffer.BlockCopy(uds, 0, withCanId, 4, uds.Length);
+                await SendDVIPacket(new Message(withCanId), logTx: false);
+                return true;
+            }
+
             await SendDVIPacket(message);
             return true;
         }
@@ -608,7 +787,64 @@ namespace PcmHacking
         /// </remarks>
         protected async override Task Receive()
         {
+            if (this.CurrentProtocol == BusProtocol.Can500k && this.softwareIsoTp)
+            {
+                // Software ISO-TP reassembles a whole message from raw frames (via ReceiveCanFrame).
+                // Keep reassembling until the active inbound filter accepts one (the reply we are
+                // waiting for) or the bus goes quiet. Off-conversation traffic - e.g. a stale ack
+                // the module repeats - is filtered out without being mistaken for silence, so a
+                // burst of it can never starve the response we are actually waiting for.
+                while (true)
+                {
+                    Message? assembled = await this.isoTp.ReceiveMessage();
+                    if (assembled == null)
+                    {
+                        // Genuine transport timeout: nothing more on the wire right now.
+                        return;
+                    }
+
+                    // Report the reassembled payload once; the ISO-TP frames are hidden.
+                    if (this.Enqueue(assembled, logReceived: false))
+                    {
+                        this.Logger.AddDebugMessage($"RX: {this.RxCanId:X3} {assembled.GetBytes().ToHex()}");
+                        return;
+                    }
+                }
+            }
+
             await ReadDVIPacket();
+        }
+
+        /// <summary>Send one raw CAN frame: DVI 0x10 with the 4-byte CAN id then the frame bytes.
+        /// With write auto-format off the device transmits these bytes verbatim as the CAN payload.</summary>
+        public async Task SendCanFrame(uint canId, byte[] framePayload)
+        {
+            byte[] withId = new byte[4 + framePayload.Length];
+            withId[0] = (byte)(canId >> 24);
+            withId[1] = (byte)(canId >> 16);
+            withId[2] = (byte)(canId >> 8);
+            withId[3] = (byte)canId;
+            Buffer.BlockCopy(framePayload, 0, withId, 4, framePayload.Length);
+            await SendDVIPacket(new Message(withId), logTx: false);
+        }
+
+        /// <summary>Read one raw CAN frame (id + data). Returns (0, empty) on a device read timeout.
+        /// Frames read while waiting for a send's TX-ack are buffered, so none are lost.</summary>
+        public async Task<(uint id, byte[] frame)> ReceiveCanFrame()
+        {
+            while (this.pendingRawCanFrames.Count == 0)
+            {
+                Response<Message> response = await ReadDVIPacket();
+                if (response.Status == ResponseStatus.Timeout)
+                {
+                    return (0u, Array.Empty<byte>());
+                }
+                // A network frame (0x08/0x09) is buffered into pendingRawCanFrames by ReadDVIPacket;
+                // any other response (e.g. a stray ack) is ignored and we read again.
+            }
+
+            (uint id, byte[] data) f = this.pendingRawCanFrames.Dequeue();
+            return (f.id, f.data);
         }
 
         private async Task<bool> ResetDevice()
@@ -618,7 +854,7 @@ namespace PcmHacking
             Msg[Msg.Length - 1] = CalcChecksum(Msg);
             await this.Port.Send(Msg);
             System.Threading.Thread.Sleep(200);
-           // await Task.Delay(200);
+            // await Task.Delay(200);
             await this.Port.DiscardBuffers();
 
             //Send ELM reset
@@ -667,7 +903,7 @@ namespace PcmHacking
             else
             {
                 this.Logger.AddUserMessage("OBDX Pro device not found or failed response");
-                return new Response<String>(ResponseStatus.Error, null);
+                return new Response<String>(ResponseStatus.Error, null!);
             }
             Details = ToolConnected;
 
@@ -701,7 +937,7 @@ namespace PcmHacking
             else
             {
                 this.Logger.AddUserMessage("Unable to read firmware version");
-                return new Response<String>(ResponseStatus.Error, null);
+                return new Response<String>(ResponseStatus.Error, null!);
             }
 
             //Hardware version
@@ -728,7 +964,7 @@ namespace PcmHacking
             else
             {
                 this.Logger.AddUserMessage("Unable to read hardware version");
-                return new Response<String>(ResponseStatus.Error, null);
+                return new Response<String>(ResponseStatus.Error, null!);
             }
 
 
@@ -750,13 +986,14 @@ namespace PcmHacking
             else
             {
                 this.Logger.AddUserMessage("Unable to read unique Serial");
-                return new Response<String>(ResponseStatus.Error, null);
+                return new Response<String>(ResponseStatus.Error, null!);
             }
         }
 
         enum OBDProtocols : UInt16
         {
-            VPW = 1
+            VPW = 1,
+            HSCAN = 2
         }
         private async Task<bool> SetProtocol(OBDProtocols val)
         {
@@ -773,22 +1010,273 @@ namespace PcmHacking
             Response<Message> m = await FindResponseFromTool(RespBytes);
             if (m.Status == ResponseStatus.Success)
             {
-                this.Logger.AddDebugMessage("OBD Protocol Set to VPW");
+                this.Logger.AddDebugMessage("OBD Protocol set to " + val);
             }
             else
             {
-                this.Logger.AddUserMessage("Unable to set OBDX Pro device to VPW mode");
+                this.Logger.AddUserMessage("Unable to set OBDX Pro protocol to " + val);
                 this.Logger.AddDebugMessage("Expected " + string.Join(" ", Array.ConvertAll(Msg, b => b.ToString("X2"))));
                 return false;
             }
             return true;
         }
 
-        private async Task<bool> SetToFilter(byte Val)
+        /// <summary>VPW and CAN 500k can both be monitored on this device.</summary>
+        public override IReadOnlyList<BusProtocol> MonitorableProtocols { get; } = new[] { BusProtocol.VPW, BusProtocol.Can500k };
+
+        /// <summary>
+        /// Begin monitoring. The VPW "to tool" filter (set in DVISetup) only passes frames addressed to
+        /// us (F0), so a passive monitor would see nothing; turn it off so all bus traffic comes through.
+        /// </summary>
+        public override async Task<bool> BeginMonitor(BusProtocol protocol)
+        {
+            if (!await this.SetProtocol(protocol))
+            {
+                return false;
+            }
+
+            if (protocol == BusProtocol.VPW)
+            {
+                await this.SetToFilter(DeviceId.Tool, false);
+            }
+
+            return true;
+        }
+
+        public override async Task EndMonitor()
+        {
+            if (this.CurrentProtocol == BusProtocol.VPW)
+            {
+                await this.SetToFilter(DeviceId.Tool, true);
+            }
+        }
+
+        /// <summary>
+        /// Install receive filters. The device holds one "to tool" filter that can be switched off,
+        /// so anything wider than the tool's own replies is served by passing everything.
+        /// </summary>
+        /// <remarks>
+        /// More traffic than was asked for reaches the application, which skips past it. That is
+        /// the trade the filter API is built around, and it beats dropping a reply.
+        /// </remarks>
+        public override async Task<bool> SetBusFilters(IReadOnlyList<BusFilter> filters)
+        {
+            if (this.CurrentProtocol != BusProtocol.VPW)
+            {
+                return false;
+            }
+
+            bool toolOnly =
+                BusFilters.TryGetDestinations(filters, out IReadOnlyList<byte> destinations) &&
+                destinations.Count == 1 &&
+                destinations[0] == DeviceId.Tool;
+
+            this.Logger.AddDebugMessage(toolOnly
+                ? "OBDX filter: replies to the tool"
+                : "OBDX filter: off, so all traffic is delivered");
+
+            return await this.SetToFilter(DeviceId.Tool, toolOnly);
+        }
+
+        public override Task<bool> RestoreBusFilters()
+        {
+            return this.CurrentProtocol == BusProtocol.VPW
+                ? this.SetBusFilters(BusFilters.VPW)
+                : Task.FromResult(true);
+        }
+
+        /// <summary>
+        /// Select the bus protocol the device communicates on. The OBDX Pro GT (and CAN-capable VT)
+        /// supports more than one on the same physical device. For CAN it switches the DVI protocol
+        /// to HS CAN and configures ISO-TP per <see cref="UseSoftwareIsoTpForCan"/> - native (a FLOW
+        /// filter; the device does reassembly/flow control) by default, or software (a PASS filter
+        /// delivering raw frames that IsoTpTransport reassembles).
+        /// </summary>
+        public override async Task<bool> SetProtocol(BusProtocol protocol)
+        {
+            if (protocol == this.CurrentProtocol)
+            {
+                return true;
+            }
+
+            if (protocol == BusProtocol.Can500k)
+            {
+                if (!this.CanSupported)
+                {
+                    this.Logger.AddUserMessage("This OBDX Pro does not support CAN.");
+                    return false;
+                }
+
+                // Switching protocol disables the network, so set protocol, configure CAN, then
+                // re-enable. Native uses a FLOW filter (device does ISO-TP); software uses a PASS
+                // filter (raw frames) plus write auto-format off, and IsoTpTransport does the framing.
+                // Both filter in hardware to the target's rx id; see UseSoftwareIsoTpForCan.
+                if (!await SetProtocol(OBDProtocols.HSCAN))
+                {
+                    return false;
+                }
+
+                if (UseSoftwareIsoTpForCan)
+                {
+                    if (!await SetWriteAutoFormat(false))
+                    {
+                        return false;
+                    }
+                    if (!await SetCanFilter(this.RxCanId, 0x7FF, CanFilterType.Pass))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    if (!await SetCanFilter(this.RxCanId, 0x7FF, CanFilterType.Flow))
+                    {
+                        return false;
+                    }
+                }
+
+                if (await EnableProtocolNetwork() == false)
+                {
+                    return false;
+                }
+
+                this.pendingRawCanFrames.Clear();
+                this.softwareIsoTp = UseSoftwareIsoTpForCan;
+                this.CanIdPrefixLength = 4;
+                this.Supports4X = false;
+                this.CurrentProtocol = BusProtocol.Can500k;
+                this.Logger.AddDebugMessage($"OBDX CAN ready: 500k, tx {this.TxCanId:X3}, rx {this.RxCanId:X3}, {(UseSoftwareIsoTpForCan ? "software ISO-TP (PASS filter)" : "native ISO-15765 (FLOW filter)")}.");
+                return true;
+            }
+
+            if (protocol == BusProtocol.VPW)
+            {
+                if (!await SetProtocol(OBDProtocols.VPW))
+                {
+                    return false;
+                }
+                Response<bool> setup = await DVISetup();
+                if (setup.Status != ResponseStatus.Success)
+                {
+                    return false;
+                }
+
+                this.softwareIsoTp = false;
+                this.CanIdPrefixLength = 0;
+                this.Supports4X = true;
+                this.CurrentProtocol = BusProtocol.VPW;
+                this.Logger.AddDebugMessage("OBDX VPW mode restored.");
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>DVI CAN filter types (manual 3.14.5): PASS passes raw matching frames, FLOW also
+        /// does on-device ISO-TP reassembly/flow control, BLOCK discards matching frames.</summary>
+        private enum CanFilterType : byte { Pass = 0x00, Flow = 0x01, Block = 0x02 }
+
+        /// <summary>
+        /// Install a CAN filter (DVI 0x34 "entire filter", sub-command 0x00). Layout:
+        /// 34 11 00 [MM NN XX ZZ] [filterId 4] [mask 4] [flowId 4] YY, where MM=filter#,
+        /// NN=00(11-bit), XX=type, ZZ=01(on), filterId = ECU response ID, flowId = the TX ID (only
+        /// used for a FLOW filter). A PASS filter still filters in hardware to filterId/mask, so the
+        /// PC only sees the target's frames - it just doesn't reassemble them.
+        /// </summary>
+        private async Task<bool> SetCanFilter(uint rxId, uint mask, CanFilterType type)
+        {
+            byte[] cmd = new byte[2 + 17 + 1];
+            cmd[0] = 0x34;
+            cmd[1] = 0x11;          // 17 data bytes follow
+            cmd[2] = 0x00;          // sub-command: entire filter
+            cmd[3] = 0x00;          // filter number 0
+            cmd[4] = 0x00;          // frame type: 11-bit
+            cmd[5] = (byte)type;    // filter type: PASS / FLOW / BLOCK
+            cmd[6] = 0x01;          // status: ON
+            cmd[7]  = (byte)(rxId >> 24); cmd[8]  = (byte)(rxId >> 16); cmd[9]  = (byte)(rxId >> 8); cmd[10] = (byte)rxId;   // filter ID = RX
+            cmd[11] = (byte)(mask >> 24); cmd[12] = (byte)(mask >> 16); cmd[13] = (byte)(mask >> 8); cmd[14] = (byte)mask;   // mask
+            cmd[15] = (byte)(this.TxCanId >> 24); cmd[16] = (byte)(this.TxCanId >> 16); cmd[17] = (byte)(this.TxCanId >> 8); cmd[18] = (byte)this.TxCanId; // flow ID = TX
+            cmd[19] = CalcChecksum(cmd);
+
+            await this.Port.Send(cmd);
+
+            Response<Message> response = await ReadDVIPacket(1000);
+            if (response.Status == ResponseStatus.Success)
+            {
+                byte[] val = response.Value.GetBytes();
+                if (val.Length > 0 && val[0] == 0x44)
+                {
+                    this.Logger.AddDebugMessage($"CAN {type} filter configured (id {rxId:X3}, mask 0x{mask:X3}).");
+                    return true;
+                }
+            }
+
+            // The device may have applied the filter even if the ack was unclear; don't hard-fail.
+            this.Logger.AddDebugMessage("CAN filter ack unclear; continuing.");
+            return true;
+        }
+
+        /// <summary>
+        /// Turn the device's automatic write framing on/off (DVI 0x34 sub 0x0F, manual 3.14.16). With
+        /// it off the device sends our bytes verbatim, so software ISO-TP supplies the PCI/length.
+        /// </summary>
+        private async Task<bool> SetWriteAutoFormat(bool on)
+        {
+            byte[] cmd = { 0x34, 0x02, 0x0F, (byte)(on ? 0x01 : 0x00), 0x00 };
+            cmd[cmd.Length - 1] = CalcChecksum(cmd);
+            await this.Port.Send(cmd);
+
+            Response<Message> response = await ReadDVIPacket(1000);
+            if (response.Status == ResponseStatus.Success)
+            {
+                byte[] val = response.Value.GetBytes();
+                if (val.Length > 0 && val[0] == 0x44)
+                {
+                    this.Logger.AddDebugMessage("CAN write auto-format " + (on ? "on." : "off."));
+                    return true;
+                }
+            }
+
+            this.Logger.AddDebugMessage("CAN write auto-format ack unclear; continuing.");
+            return true;
+        }
+
+        /// <summary>
+        /// Query the tool's supported OBD protocols (DVI 0x22 sub 0x05) and return whether HS CAN
+        /// (bit 2 of the first protocol byte) is available.
+        /// </summary>
+        private async Task<bool> QueryCanSupported()
+        {
+            byte[] Msg = OBDXProDevice.DVI_Supported_OBD_Protocols.GetBytes();
+            Msg[Msg.Length - 1] = CalcChecksum(Msg);
+            await this.Port.Send(Msg);
+
+            Response<Message> m = await ReadDVIPacket(500);
+            if (m.Status != ResponseStatus.Success)
+            {
+                this.Logger.AddDebugMessage("Could not read supported OBD protocols; assuming VPW only.");
+                return false;
+            }
+
+            // Response: 32 03 05 XX NN YY -> XX is the protocol bitmask, bit 2 = HS CAN.
+            byte[] val = m.Value.GetBytes();
+            if (val.Length < 5 || val[2] != 0x05)
+            {
+                return false;
+            }
+            return (val[3] & 0x04) != 0;
+        }
+
+        private Task<bool> SetToFilter(byte Val)
+        {
+            return this.SetToFilter(Val, true);
+        }
+
+        private async Task<bool> SetToFilter(byte Val, bool on)
         {
             byte[] Msg = OBDXProDevice.DVI_Set_To_Filter.GetBytes();
             Msg[3] = Val; // DeviceId.Tool;
-            Msg[4] = 1; //on
+            Msg[4] = (byte)(on ? 1 : 0);
             Msg[Msg.Length - 1] = CalcChecksum(Msg);
             await this.Port.Send(Msg);
 
@@ -840,23 +1328,23 @@ namespace PcmHacking
         /// <remarks>
         /// The caller must also tell the PCM to switch speeds
         /// </remarks>
-        protected override async Task<bool> SetVpwSpeedInternal(VpwSpeed newSpeed)
+        protected override async Task<bool> SetVPWSpeedInternal(VPWSpeed newSpeed)
         {
 
             byte[] Msg = OBDXProDevice.DVI_Set_Speed.GetBytes();
 
-            if (newSpeed == VpwSpeed.Standard)
+            if (newSpeed == VPWSpeed.Standard)
             {
                 this.Logger.AddDebugMessage("DVI setting VPW 1X");
                 Msg[3] = 0;
-                this.vpwSpeed = VpwSpeed.Standard;
+                this.vpwSpeed = VPWSpeed.Standard;
 
             }
             else
             {
                 this.Logger.AddDebugMessage("DVI setting VPW 4X");
                 Msg[3] = 1;
-                this.vpwSpeed = VpwSpeed.FourX;
+                this.vpwSpeed = VPWSpeed.FourX;
             }
 
             Msg[Msg.Length - 1] = CalcChecksum(Msg);
@@ -945,7 +1433,12 @@ namespace PcmHacking
 
         public override void ClearMessageBuffer()
         {
-            this.Port.DiscardBuffers();
+            try
+            {
+                this.Port.DiscardBuffers();
+            } catch {
+                this.Dispose();
+            }
         }
 
         /// <summary>
@@ -954,7 +1447,7 @@ namespace PcmHacking
         private int GetReceiveTimeout()
         {
             int result;
-            if (this.vpwSpeed == VpwSpeed.Standard)
+            if (this.vpwSpeed == VPWSpeed.Standard)
             {
                 switch (this.currentTimeoutScenario)
                 {
@@ -1004,6 +1497,10 @@ namespace PcmHacking
 
                     case TimeoutScenario.DataLoggingStreaming:
                         result = 0;
+                        break;
+
+                    case TimeoutScenario.Detect:
+                        result = 500;
                         break;
 
                     case TimeoutScenario.Maximum:
@@ -1058,6 +1555,10 @@ namespace PcmHacking
                         result = 15;
                         break;
 
+                    case TimeoutScenario.Detect:
+                        result = 500;
+                        break;
+
                     case TimeoutScenario.Maximum:
                         result = 1020;
                         break;
@@ -1068,6 +1569,24 @@ namespace PcmHacking
             }
 
             return result;
+        }
+
+        public async override Task<bool> CheckDeviceConnection() // This should only be called on a device already in DVI mode.
+        {
+            byte[] sendBytes = OBDXProDevice.DVI_BOARD_NAME.GetBytes();
+            sendBytes[sendBytes.Length - 1] = CalcChecksum(sendBytes);
+            await this.Port.Send(sendBytes);
+            Response<Message> response = await ReadDVIPacket(200);
+            if(response.Status == ResponseStatus.Success)
+            {
+                byte[] val = response.Value.GetBytes();
+                string nameTest = System.Text.Encoding.ASCII.GetString(val, 3, val[1] - 1);
+                if(nameTest == ToolConnected)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

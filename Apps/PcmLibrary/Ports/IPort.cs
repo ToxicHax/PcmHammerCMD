@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -22,6 +23,8 @@ namespace PcmHacking
         /// Send a sequence of bytes.
         /// </summary>
         Task Send(byte[] buffer);
+
+        Task ChangeBaudRate(int baudRate);
 
         /// <summary>
         /// Receive a buffer of bytes.
@@ -54,6 +57,6 @@ namespace PcmHacking
 
         public int Timeout { get; set; }
 
-        public Action<byte[], int> DataReceived { get; set; }
+        public Action<byte[], int>? DataReceived { get; set; }
     }
 }

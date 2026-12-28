@@ -1,4 +1,5 @@
-﻿//#define FAST_LOGGING
+﻿// SPDX-License-Identifier: GPL-3.0-only
+//#define FAST_LOGGING
 
 using System;
 using System.Collections.Generic;
@@ -35,14 +36,12 @@ namespace PcmHacking
         /// </summary>
         public FastLogger(
             Vehicle vehicle,
-            CanLogger canLogger,
             uint osid,
             DpidConfiguration dpidConfiguration,
             MathValueProcessor mathValueProcessor,
             ILogger uiLogger)
             : base(
                   vehicle,
-                  canLogger,
                   osid,
                   dpidConfiguration,
                   mathValueProcessor,
@@ -68,6 +67,20 @@ namespace PcmHacking
         }
 
         /// <summary>
+        /// Stop the stream. This logger is the only one that starts one.
+        /// </summary>
+        public override async Task Suspend()
+        {
+            await this.Vehicle.SetDeviceTimeout(TimeoutScenario.Minimum);
+            await this.Vehicle.StopDpidStream(this.Dpids);
+        }
+
+        public override async Task Resume()
+        {
+            await this.StartLoggingInternal();
+        }
+
+        /// <summary>
         /// Invoke this repeatedly to get each row of data from the PCM.
         /// </summary>
         /// <returns></returns>
@@ -75,7 +88,7 @@ namespace PcmHacking
         {
             for (int count = 0; count < 6 && !row.IsComplete; count++)
             {
-                RawLogData rawData = await this.Vehicle.ReadLogData();
+                RawLogData? rawData = await this.Vehicle.ReadLogData();
                 if (rawData == null)
                 {
                     this.UILogger.AddDebugMessage("Received nothing.");

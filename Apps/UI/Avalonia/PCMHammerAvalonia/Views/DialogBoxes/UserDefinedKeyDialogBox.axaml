@@ -1,0 +1,17 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:vm="using:PCMHammerAvalonia.ViewModels"
+        xmlns:views="using:PCMHammerAvalonia.Views.DialogBoxes"
+        x:Class="PCMHammerAvalonia.Views.DialogBoxes.UserDefinedKeyDialogBox"
+        x:DataType="vm:UserDefinedKeyViewModel"
+        mc:Ignorable="d"
+        CanResize="False"
+        SizeToContent="WidthAndHeight"
+        MinWidth="300"
+        WindowStartupLocation="CenterOwner"
+        Title="User Defined Key">
+
+    <views:UserDefinedKeyView/>
+</Window>

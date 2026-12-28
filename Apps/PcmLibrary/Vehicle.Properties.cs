@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -21,44 +22,14 @@ namespace PcmHacking
         /// </summary>
         public async Task<Response<string>> QueryVin()
         {
-            await this.device.SetTimeout(TimeoutScenario.ReadProperty);
-
-            this.device.ClearMessageQueue();
-
-            if (!await this.device.SendMessage(this.protocol.CreateVinRequest1()))
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. Request for block 1 failed.");
-            }
-
-            Message response1 = await this.device.ReceiveMessage();
-            if (response1 == null)
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. No response to request for block 1.");
-            }
-
-            if (!await this.device.SendMessage(this.protocol.CreateVinRequest2()))
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. Request for block 2 failed.");
-            }
-
-            Message response2 = await this.device.ReceiveMessage();
-            if (response2 == null)
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. No response to request for block 2.");
-            }
-
-            if (!await this.device.SendMessage(this.protocol.CreateVinRequest3()))
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. Request for block 3 failed.");
-            }
-
-            Message response3 = await this.device.ReceiveMessage();
-            if (response3 == null)
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. No response to request for block 3.");
-            }
-
-            return this.protocol.ParseVinResponses(response1.GetBytes(), response2.GetBytes(), response3.GetBytes());
+            return await this.ReadBlockSequence(
+                new Func<Message>[]
+                {
+                    this.protocol.CreateVinRequest1,
+                    this.protocol.CreateVinRequest2,
+                    this.protocol.CreateVinRequest3,
+                },
+                r => this.protocol.ParseVinResponses(r[0].GetBytes(), r[1].GetBytes(), r[2].GetBytes()));
         }
 
         /// <summary>
@@ -66,44 +37,14 @@ namespace PcmHacking
         /// </summary>
         public async Task<Response<string>> QuerySerial()
         {
-            await this.device.SetTimeout(TimeoutScenario.ReadProperty);
-
-            this.device.ClearMessageQueue();
-
-            if (!await this.device.SendMessage(this.protocol.CreateSerialRequest1()))
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. Request for block 1 failed.");
-            }
-
-            Message response1 = await this.device.ReceiveMessage();
-            if (response1 == null)
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. No response to request for block 1.");
-            }
-
-            if (!await this.device.SendMessage(this.protocol.CreateSerialRequest2()))
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. Request for block 2 failed.");
-            }
-
-            Message response2 = await this.device.ReceiveMessage();
-            if (response2 == null)
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. No response to request for block 2.");
-            }
-
-            if (!await this.device.SendMessage(this.protocol.CreateSerialRequest3()))
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. Request for block 3 failed.");
-            }
-
-            Message response3 = await this.device.ReceiveMessage();
-            if (response3 == null)
-            {
-                return Response.Create(ResponseStatus.Timeout, "Unknown. No response to request for block 3.");
-            }
-
-            return this.protocol.ParseSerialResponses(response1, response2, response3);
+            return await this.ReadBlockSequence(
+                new Func<Message>[]
+                {
+                    this.protocol.CreateSerialRequest1,
+                    this.protocol.CreateSerialRequest2,
+                    this.protocol.CreateSerialRequest3,
+                },
+                r => this.protocol.ParseSerialResponses(r[0], r[1], r[2]));
         }
 
         /// <summary>
@@ -165,24 +106,24 @@ namespace PcmHacking
 
             if (vin.Length != 17) // should never happen, but....
             {
-                this.logger.AddUserMessage("VIN " + vin + " is not 17 characters long!");
+                logger.AddUserMessage("VIN " + vin + " is not 17 characters long!");
                 return Response.Create(ResponseStatus.Error, false);
             }
 
-            this.logger.AddUserMessage("Changing VIN to " + vin);
+            logger.AddUserMessage("Changing VIN to " + vin);
 
             byte[] bvin = Encoding.ASCII.GetBytes(vin);
             byte[] vin1 = new byte[6] { 0x00, bvin[0], bvin[1], bvin[2], bvin[3], bvin[4] };
             byte[] vin2 = new byte[6] { bvin[5], bvin[6], bvin[7], bvin[8], bvin[9], bvin[10] };
             byte[] vin3 = new byte[6] { bvin[11], bvin[12], bvin[13], bvin[14], bvin[15], bvin[16] };
 
-            this.logger.AddUserMessage("Block 1");
+            logger.AddUserMessage("Block 1");
             Response<bool> block1 = await WriteBlock(BlockId.Vin1, vin1);
             if (block1.Status != ResponseStatus.Success) return Response.Create(ResponseStatus.Error, false);
-            this.logger.AddUserMessage("Block 2");
+            logger.AddUserMessage("Block 2");
             Response<bool> block2 = await WriteBlock(BlockId.Vin2, vin2);
             if (block2.Status != ResponseStatus.Success) return Response.Create(ResponseStatus.Error, false);
-            this.logger.AddUserMessage("Block 3");
+            logger.AddUserMessage("Block 3");
             Response<bool> block3 = await WriteBlock(BlockId.Vin3, vin3);
             if (block3.Status != ResponseStatus.Success) return Response.Create(ResponseStatus.Error, false);
 
@@ -196,7 +137,26 @@ namespace PcmHacking
         public async Task<Response<UInt32>> QueryOperatingSystemId(CancellationToken cancellationToken)
         {
             await this.device.SetTimeout(TimeoutScenario.ReadProperty);
-            return await this.QueryUnsignedValue(this.protocol.CreateOperatingSystemIdReadRequest, cancellationToken);
+
+            Response<UInt32> response = await this.QueryUnsignedValue(BlockId.OperatingSystemID, cancellationToken);
+            if (response.Status != ResponseStatus.Success || response.Value != 0xFFFFFFFF)
+            {
+                return response;
+            }
+
+            logger.AddDebugMessage("OSID query returned 0xFFFFFFFF for 3C 0A. Retrying 3C 0B.");
+
+            var fallbackQuery = this.CreateQuery(
+                this.protocol.CreateEngineCalIDReadRequest,
+                message => this.protocol.ParseUInt32FromBlockReadResponse(message, BlockId.EngineCalID),
+                cancellationToken);
+
+            Response<UInt32> fallbackResponse = await fallbackQuery.Execute();
+            if (fallbackResponse.Status == ResponseStatus.Success)
+            {
+                return fallbackResponse;
+            }
+            return response;
         }
 
         /// <summary>
@@ -207,7 +167,7 @@ namespace PcmHacking
         /// </remarks>
         public async Task<Response<UInt32>> QueryHardwareId()
         {
-            return await this.QueryUnsignedValue(this.protocol.CreateHardwareIdReadRequest, CancellationToken.None);
+            return await this.QueryUnsignedValue(BlockId.HardwareID, CancellationToken.None);
         }
 
         /// <summary>
@@ -219,20 +179,69 @@ namespace PcmHacking
 
             var query = this.CreateQuery(
                 this.protocol.CreateCalibrationIdReadRequest,
-                this.protocol.ParseUInt32FromBlockReadResponse,
+                message => this.protocol.ParseUInt32FromBlockReadResponse(message, BlockId.CalibrationID),
                 CancellationToken.None);
             return await query.Execute();
         }
 
         /// <summary>
-        /// Helper function for queries that return unsigned 32-bit integers.
+        /// Read a block that holds an unsigned 32-bit integer. Only the reply for that block is
+        /// accepted.
         /// </summary>
-        private async Task<Response<UInt32>> QueryUnsignedValue(Func<Message> generator, CancellationToken cancellationToken)
+        private async Task<Response<UInt32>> QueryUnsignedValue(byte block, CancellationToken cancellationToken)
         {
             await this.device.SetTimeout(TimeoutScenario.ReadProperty);
 
-            var query = this.CreateQuery(generator, this.protocol.ParseUInt32FromBlockReadResponse, cancellationToken);
+            var query = this.CreateQuery(
+                () => this.protocol.CreateReadRequest(block),
+                message => this.protocol.ParseUInt32FromBlockReadResponse(message, block),
+                cancellationToken);
             return await query.Execute();
+        }
+
+        /// <summary>
+        /// Helper for properties the PCM returns as a fixed sequence of VPW blocks (VIN and
+        /// serial are each three blocks). Sends each block request in turn, collects the
+        /// replies under a single inbound-filter scope, then hands the raw responses to the
+        /// caller's parser.
+        /// </summary>
+        /// <remarks>
+        /// This multi-block shape is VPW-specific: on CAN the same data is a single
+        /// ReadDataByIdentifier, so this stays a VPW-local helper rather than a cross-protocol
+        /// abstraction. The CAN path fans out separately at the command layer.
+        /// </remarks>
+        private async Task<Response<string>> ReadBlockSequence(
+            Func<Message>[] requestFactories,
+            Func<Message[], Response<string>> parse)
+        {
+            await this.device.SetTimeout(TimeoutScenario.ReadProperty);
+            this.device.ClearMessageQueue();
+
+            Message[] responses = new Message[requestFactories.Length];
+            Message first = requestFactories[0]();
+
+            // The whole sequence is one logical read from the PCM, so filter to its replies
+            // for the duration. All blocks target the same module, so the first request's
+            // predicate covers them all.
+            using (this.device.FilterInbound(MessageFilters.RepliesFrom(first)))
+            {
+                for (int i = 0; i < requestFactories.Length; i++)
+                {
+                    Message request = (i == 0) ? first : requestFactories[i]();
+                    if (!await this.device.SendMessage(request))
+                    {
+                        return Response.Create(ResponseStatus.Timeout, $"Unknown. Request for block {i + 1} failed.");
+                    }
+
+                    responses[i] = await this.device.ReceiveMessage();
+                    if (responses[i] == null)
+                    {
+                        return Response.Create(ResponseStatus.Timeout, $"Unknown. No response to request for block {i + 1}.");
+                    }
+                }
+            }
+
+            return parse(responses);
         }
     }
 }

@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net48;net10.0-windows</TargetFrameworks>
+    <RootNamespace>PcmLibraryWindowsApi</RootNamespace>
+    <AssemblyName>PcmLibraryWindowsApi</AssemblyName>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <FileAlignment>512</FileAlignment>
+    <Deterministic>true</Deterministic>
+    <!-- This project keeps its metadata in Properties/AssemblyInfo.cs. Without this the SDK
+         generates a second set of the same attributes and every build fails with CS0579. -->
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <!-- Some PackageReferences (e.g. System.Management) carry runtime-specific assets; VS
+         msbuild's NuGet asset resolver requires a RuntimeIdentifier to pick them, otherwise
+         it errors. net48 only ever runs on Windows, so pin 'win'. (dotnet build does not
+         require this, but the release build uses msbuild so Costura embeds the full closure.)
+
+         Scoped to net48 deliberately. Applied to every framework it also became the RID for
+         the net10.0-windows leg, and 'win' is an abstract RID with no runtime pack, so any
+         RID-specific publish of a net10.0 consumer (the WPF app's single-file build) died
+         with NETSDK1082. NuGet unions RIDs across frameworks when it writes
+         project.assets.json, so net48/win is still restored exactly as before. -->
+    <RuntimeIdentifiers Condition="'$(TargetFramework)' == 'net48'">win</RuntimeIdentifiers>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="InTheHand.Net.Bluetooth" />
+    <PackageReference Include="System.Configuration.ConfigurationManager" />
+    <PackageReference Include="System.IO.Ports" />
+    <PackageReference Include="System.Management" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\PcmLibrary\PcmLibrary.csproj" />
+    <ProjectReference Include="..\J2534DotNet\J2534DotNet\J2534DotNet.csproj" />
+  </ItemGroup>
+
+</Project>

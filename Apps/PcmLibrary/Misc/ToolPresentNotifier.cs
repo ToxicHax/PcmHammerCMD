@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -73,13 +74,25 @@ namespace PcmHacking
         /// <summary>
         /// Send a tool-present message.
         /// </summary>
+        /// <remarks>
+        /// This is a fire-and-forget broadcast with no expected reply, so it sends directly
+        /// on the device rather than through a Query. That keeps it outside the Query
+        /// inbound-filter scope — there is no response to filter for, and it must not disturb
+        /// the filter belonging to whatever exchange is currently in progress.
+        /// </remarks>
         private async Task SendNotification()
         {
-            this.logger.AddDebugMessage("Sending 'test device present' notification.");
+            logger.AddDebugMessage("Sending 'test device present' notification.");
             Message message = this.protocol.CreateTestDevicePresentNotification();
             TimeoutScenario originalScenario = await this.device.SetTimeout(TimeoutScenario.Minimum);
             await this.device.SendMessage(message);
-            await this.device.SetTimeout(originalScenario);
+
+            // Undefined means no scenario was in effect (e.g. right after a protocol switch), so
+            // there is nothing to restore; the next operation sets its own.
+            if (originalScenario != TimeoutScenario.Undefined)
+            {
+                await this.device.SetTimeout(originalScenario);
+            }
         }
     }
 }

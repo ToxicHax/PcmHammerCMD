@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -45,6 +46,11 @@ namespace PcmHacking
         /// The request was refused.
         /// </summary>
         Refused = 6,
+
+        /// <summary>
+        /// The operation completed but the result could not be verified (e.g. CRC timed out).
+        /// </summary>
+        Unverified = 7,
     }
 
     /// <summary>

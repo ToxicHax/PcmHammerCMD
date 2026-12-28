@@ -1,4 +1,5 @@
-﻿using System;
+﻿// SPDX-License-Identifier: GPL-3.0-only
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -41,19 +42,34 @@ namespace PcmHacking
         /// <summary>
         /// Optionally use tool-present messages as a way of polling for slow responses.
         /// </summary>
-        private ToolPresentNotifier notifier;
+        private ToolPresentNotifier? notifier;
 
         /// <summary>
         /// Provides access to the Results and Debug panes.
         /// </summary>
         private ILogger logger;
 
+        /// <summary>
+        /// Optional inbound address filter, installed on the device for the duration of
+        /// Execute(). Decides which received messages are on-conversation for this
+        /// exchange; unrelated bus traffic is dropped before it reaches the response
+        /// selector. Null means "derive a default from the outgoing request".
+        /// </summary>
+        private Func<Message, Predicate<Message>>? acceptInbound;
+
         public int MaxTimeouts { get; set; }
 
         /// <summary>
         /// Constructor.
         /// </summary>
-        public Query(Device device, Func<Message> generator, Func<Message, Response<T>> filter, ILogger logger, CancellationToken cancellationToken, ToolPresentNotifier notifier = null)
+        /// <param name="acceptInbound">
+        /// Optional factory that, given the outgoing request, returns the predicate used
+        /// to filter inbound traffic for this exchange. When null,
+        /// <see cref="MessageFilters.RepliesFrom"/> is used: it keeps only messages addressed
+        /// to the tool from the module we queried. Pass a predicate that accepts everything
+        /// for broadcast / multi-module exchanges.
+        /// </param>
+        public Query(Device device, Func<Message> generator, Func<Message, Response<T>> filter, ILogger logger, CancellationToken cancellationToken, ToolPresentNotifier? notifier = null, Func<Message, Predicate<Message>>? acceptInbound = null)
         {
             this.device = device;
             this.generator = generator;
@@ -61,6 +77,7 @@ namespace PcmHacking
             this.logger = logger;
             this.notifier = notifier;
             this.cancellationToken = cancellationToken;
+            this.acceptInbound = acceptInbound;
             this.MaxTimeouts = 5;
         }
 
@@ -73,19 +90,26 @@ namespace PcmHacking
 
             Message request = this.generator();
 
+            // Filter inbound traffic to this conversation for as long as this exchange is
+            // trying. The 'using' guarantees the filter is removed on every exit path below
+            // (success, error, retry exhaustion, cancellation, or exception), so the filter
+            // never outlives the attempt.
+            Predicate<Message> accept = this.acceptInbound != null ? this.acceptInbound(request) : MessageFilters.RepliesFrom(request);
+            using (this.device.FilterInbound(accept))
+            {
             bool success = false;
             for (int sendAttempt = 1; sendAttempt <= 2; sendAttempt++)
             {
                 if (this.cancellationToken.IsCancellationRequested)
                 {
-                    return Response.Create(ResponseStatus.Cancelled, default(T));
+                    return Response.Create(ResponseStatus.Cancelled, default(T)!);
                 }
 
                 success = await this.device.SendMessage(request);
 
                 if (!success)
                 {
-                    this.logger.AddDebugMessage("Send failed. Attempt #" + sendAttempt.ToString());
+                    logger.AddDebugMessage("Send failed. Attempt #" + sendAttempt.ToString());
                     continue;
                 }
 
@@ -96,7 +120,7 @@ namespace PcmHacking
                 {
                     if (this.cancellationToken.IsCancellationRequested)
                     {
-                        return Response.Create(ResponseStatus.Cancelled, default(T));
+                        return Response.Create(ResponseStatus.Cancelled, default(T)!);
                     }
 
                     Message received = await this.device.ReceiveMessage();
@@ -107,7 +131,7 @@ namespace PcmHacking
                         if (timeouts >= this.MaxTimeouts)
                         {
                             // Maybe try sending again if we haven't run out of send attempts.
-                            this.logger.AddDebugMessage(
+                            logger.AddDebugMessage(
                                 string.Format(
                                     "Receive timed out. Attempt #{0}, Timeout #{1}.",
                                     receiveAttempt,
@@ -129,7 +153,12 @@ namespace PcmHacking
                         return result;
                     }
 
-                    this.logger.AddDebugMessage(
+                    if (result.Status == ResponseStatus.Error)
+                    {
+                        return Response.Create(ResponseStatus.Error, default(T)!);
+                    }
+
+                    logger.AddDebugMessage(
                         string.Format(
                             "Received an unexpected response. Attempt #{0}, status {1}.",
                             receiveAttempt,
@@ -137,7 +166,8 @@ namespace PcmHacking
                 }
             }
 
-            return Response.Create(ResponseStatus.Error, default(T));
+            return Response.Create(ResponseStatus.Error, default(T)!);
+            } // using (FilterInbound)
         }
     }
 }
