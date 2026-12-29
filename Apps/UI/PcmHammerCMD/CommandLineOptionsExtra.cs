@@ -14,6 +14,9 @@ namespace CMDVersion
         public bool ShowCMDVersion { get; set; }
         public bool HideConsole { get; set; }
         public string? KernelDir { get; set; }
+        public string? ForcePcm { get; set; }
+        public bool Disable4x { get; set; }
+        public bool ForceWriteAllSectors { get; set; }
         public bool Debug { get; set; }
         public bool ShowHelp { get; set; }
 
@@ -70,6 +73,21 @@ namespace CMDVersion
                         anyMatched = true;
                         break;
 
+                    case "--force-pcm":
+                        options.ForcePcm = TakeOptionalValue(args, ref i);
+                        anyMatched = true;
+                        break;
+
+                    case "--disable-4x":
+                        options.Disable4x = true;
+                        anyMatched = true;
+                        break;
+
+                    case "--force":
+                        options.ForceWriteAllSectors = true;
+                        anyMatched = true;
+                        break;
+
                     case "--debug":
                         options.Debug = true;
                         anyMatched = true;
@@ -106,6 +124,9 @@ namespace CMDVersion
             Console.WriteLine("  --cmdversion    Display version of CMD build (not PcmHammer version)");
             Console.WriteLine("  --hideconsole   Hides the console window (runs in background until 'quit' is sent via pipe)");
             Console.WriteLine("  --kernel-dir    Directory containing Kernel-*.bin / Loader-*.bin files (defaults to app directory)");
+            Console.WriteLine("  --force-pcm     Force a specific PCM type (e.g. P59, P01, E38) instead of auto-detecting by OSID");
+            Console.WriteLine("  --disable-4x    Keep VPW at standard (1X) speed instead of switching to 4X");
+            Console.WriteLine("  --force         Force writing all in-scope flash sectors even if CRCs already match");
             Console.WriteLine("  --debug         Enable verbose debug logging");
             Console.WriteLine("  --help          Display this help screen");
         }

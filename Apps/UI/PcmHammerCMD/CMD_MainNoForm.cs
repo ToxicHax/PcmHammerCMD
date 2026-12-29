@@ -2,8 +2,8 @@ using PcmHacking;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,15 +12,21 @@ namespace CMDVersion
 {
     public class CMD_MainNoForm : ILogger, IPipeCallback, IDisposable
     {
-        public string CMD_BUILD_VERSION = "0.1";
+        public string CMD_BUILD_VERSION = "0.2";
 
         [DllImport("user32.dll")]
         private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetConsoleWindow();
 
-        private const int CMD_HIDE = 0;
+        private const int SW_HIDE = 0;
+        private const int SW_SHOW = 5;
+
+        private static readonly object pipeWriteLock = new object();
 
         public string? PATH_SAVE_PCM_IMAGE { get; set; }
         public string? DEVICE_TYPE { get; private set; }
@@ -47,24 +53,50 @@ namespace CMDVersion
 
         public bool SHOW_DEBUG_MESSAGES = false;
         public bool HIDE_CONSOLE_WINDOW = false;
+        public bool STREAM_LOGS_OVER_PIPE = false;
+        public bool? ENABLE_4X_OVERRIDE = null;
 
         public string KernelDirectory { get; set; } = AppDomain.CurrentDomain.BaseDirectory;
+        public PcmType FORCED_PCM_TYPE { get; set; } = PcmType.Undefined;
+
+        private string lastOperationError = string.Empty;
+        private string lastUserMessage = string.Empty;
+        private bool bypassChecksumsNextWrite = false;
 
         public Dictionary<string, CMD_PipeCommand> pipe_commands = new Dictionary<string, CMD_PipeCommand>();
         private MemoryStream? read_memoryStream;
 
-        private readonly string command_desc_readentire = "path=<file_path>\n-> Reads the PCM to the provided file path,\nexample: read_entire path=C:\\Users\\-USERNAME-\\CMDHammer\\output.bin";
-        private readonly string command_desc_readprops = "Reads only the OS ID, VIN...etc";
-        private readonly string command_desc_writeentire = "path=<file_path>\n-> Writes a full bin to the PCM from the provided file path,\nexample: write_pcm path=C:\\Users\\-USERNAME-\\CMDHammer\\modded.bin;Full";
+        private readonly string command_desc_readentire = "path=<file_path>[;<pcm_type>]\n-> Reads the PCM to the provided file path (optional PcmType override e.g. P59),\nexample: read_entire path=C:\\Users\\-USERNAME-\\CMDHammer\\output.bin;P59";
+        private readonly string command_desc_readprops = "Reads VPW OS ID, VIN, CalID, etc.";
+        private readonly string command_desc_identify = "Unified VPW + CAN PCM identification via Vehicle.ReadIdentity.";
+        private readonly string command_desc_writeentire = "path=<file_path>;<write_type>[;<bin_vin>[;<pcm_type>[;ignore_checksums]]]\n-> Writes a bin/phz to the PCM (optional VIN guard, PcmType override, and one-shot checksum bypass),\nexample: write_pcm path=C:\\Users\\-USERNAME-\\CMDHammer\\modded.bin;Full;;P59";
+        private readonly string command_desc_recoveryread = "path=<file_path>;<pcm_type>\n-> Recovery read for a PCM stuck in boot loader mode.";
+        private readonly string command_desc_recoverywrite = "path=<file_path>;<write_type>;<pcm_type>[;ignore_checksums]\n-> Recovery write for a PCM stuck in boot loader mode.";
+        private readonly string command_desc_validatefile = "path=<file_path>[;<pcm_type>]\n-> Offline validation of a .bin/.phz file and its checksums (no device required).";
+        private readonly string command_desc_bypasschecksum = "Arms a one-shot checksum bypass for the NEXT write only (WARNING: WILL USUALLY BRICK).";
         private readonly string command_desc_getdevices = "\n-> Returns a list of device categories, types and com ports available.\nReturns device_list|category0,category1...|type0,type1,type2...|j2534_0,j2534_1...|com0,com1,com2...";
         private readonly string command_desc_setcurrdevice = "<device_cat>,<device_type>,<device_port>\n-> Expects a device category, type and com port, sets and saves it.";
         private readonly string command_desc_testcurrdevice = "\n-> Checks if the current selected device is alive";
+        private readonly string command_desc_setpcmtype = "<pcm_type>\n-> Sets a session-wide forced PCM type (e.g. P59, P01, E38, or Undefined for auto-detect).";
+        private readonly string command_desc_getpcmtypes = "\n-> Returns a comma-separated list of all valid PcmType names.";
+        private readonly string command_desc_getlasterror = "\n-> Returns the last error or status detail recorded by the server.";
+        private readonly string command_desc_set4x = "<True|False>\n-> Enables or disables VPW 4X high-speed mode.";
+        private readonly string command_desc_setforcewrite = "<True|False>\n-> Enables or disables ForceWriteAllSectors.";
+        private readonly string command_desc_setkerneldir = "<directory_path>\n-> Sets the directory used to load Kernel-*.bin / Loader-*.bin files.";
+        private readonly string command_desc_setlogstream = "<True|False>\n-> Enables or disables real-time log|<timestamp>|<msg> streaming over the pipe.";
+        private readonly string command_desc_ping = "\n-> Returns pong|<version>|<busy>.";
+        private readonly string command_desc_cancel = "\n-> Cancels the currently running read/write operation.";
+        private readonly string command_desc_shutdown = "\n-> Stops the PcmHammerCMD server cleanly.";
 
         public List<string> DeviceTypeList { get; private set; }
         public string? CURRENT_VALID_DEVICE { get; private set; }
 
         private Vehicle? vehicle;
         private CancellationTokenSource? cancellationTokenSource;
+        private readonly CancellationTokenSource serverShutdownCts = new CancellationTokenSource();
+        private CMD_ControlPipeServer? controlPipeServer;
+        private CMD_TrayIcon? trayIcon;
+        private StreamWriter? activePipeWriter;
         private int activeOperation = 0;
 
         private bool IsWorkerBusy => Volatile.Read(ref activeOperation) != 0;
@@ -80,10 +112,25 @@ namespace CMDVersion
 
             RegisterPipeCommand("read_entire", command_desc_readentire, command_Read_EntireAsync);
             RegisterPipeCommand("read_properties", command_desc_readprops, command_Read_PropertiesAsync);
+            RegisterPipeCommand("identify_pcm", command_desc_identify, command_IdentifyPcmAsync);
             RegisterPipeCommand("write_pcm", command_desc_writeentire, command_Write_EntireAsync);
+            RegisterPipeCommand("recovery_read", command_desc_recoveryread, command_RecoveryReadAsync);
+            RegisterPipeCommand("recovery_write", command_desc_recoverywrite, command_RecoveryWriteAsync);
+            RegisterPipeCommand("validate_file", command_desc_validatefile, command_ValidateFileAsync);
+            RegisterPipeCommand("bypass_checksums_once", command_desc_bypasschecksum, command_BypassChecksumsOnceAsync);
             RegisterPipeCommand("get_devices", command_desc_getdevices, command_GetDevicesAsync);
             RegisterPipeCommand("set_current_device", command_desc_setcurrdevice, command_SetCurrentDeviceAsync);
             RegisterPipeCommand("test_current_device", command_desc_testcurrdevice, command_TestCurrentDeviceAsync);
+            RegisterPipeCommand("set_pcm_type", command_desc_setpcmtype, command_SetPcmTypeAsync);
+            RegisterPipeCommand("get_pcm_types", command_desc_getpcmtypes, command_GetPcmTypesAsync);
+            RegisterPipeCommand("get_last_error", command_desc_getlasterror, command_GetLastErrorAsync);
+            RegisterPipeCommand("set_4x", command_desc_set4x, command_Set4xAsync);
+            RegisterPipeCommand("set_force_write", command_desc_setforcewrite, command_SetForceWriteAsync);
+            RegisterPipeCommand("set_kernel_dir", command_desc_setkerneldir, command_SetKernelDirAsync);
+            RegisterPipeCommand("set_log_stream", command_desc_setlogstream, command_SetLogStreamAsync);
+            RegisterPipeCommand("ping", command_desc_ping, command_PingAsync);
+            RegisterPipeCommand("cancel", command_desc_cancel, command_CancelAsync);
+            RegisterPipeCommand("shutdown", command_desc_shutdown, command_ShutdownAsync);
 
             DeviceTypeList = new List<string>();
             foreach (DeviceDescriptor descriptor in DeviceCatalog.OfferedDevices)
@@ -95,7 +142,20 @@ namespace CMDVersion
                 DeviceTypeList.Add(MockDevice.DeviceType);
             }
 
-            AppDomain.CurrentDomain.ProcessExit += (s, e) => DisposeVehicle();
+            AppDomain.CurrentDomain.ProcessExit += (s, e) =>
+            {
+                DisposeVehicle();
+                trayIcon?.Dispose();
+            };
+        }
+
+        public static void WritePipeLineSafe(StreamWriter writer, string message)
+        {
+            lock (pipeWriteLock)
+            {
+                writer.WriteLine(message);
+                writer.Flush();
+            }
         }
 
         public void Run()
@@ -104,31 +164,120 @@ namespace CMDVersion
 
             AddLineBreakMessage("CMD PcmHammer version " + CMD_BUILD_VERSION, ConsoleColor.Cyan, ConsoleColor.Black);
 
-            Task<CMD_PipeServer> task = Task.Run(() => new CMD_PipeServer(this));
+            // Start system tray icon so user can always see/stop the background server.
+            trayIcon = new CMD_TrayIcon(ToggleConsoleVisibility, RequestServerShutdown, () => IsWorkerBusy);
+            trayIcon.Start();
+
+            // Start out-of-band control pipe (ping / cancel / shutdown).
+            controlPipeServer = new CMD_ControlPipeServer(HandleControlPipeCommand);
+            controlPipeServer.Start();
+
+            // Start main command pipe server.
+            Task<CMD_PipeServer> task = Task.Run(() => new CMD_PipeServer(this, serverShutdownCts.Token));
 
             MainNoForm_Init();
 
             if (HIDE_CONSOLE_WINDOW)
             {
-                var handle = GetConsoleWindow();
-                if (handle != IntPtr.Zero)
-                {
-                    ShowWindow(handle, CMD_HIDE);
-                }
+                SetConsoleVisible(false);
             }
             else
             {
-                DoConsoleInput();
-
-                AddUserMessage("Server is still running, WARNING: forcefully closing this window could cause damages to any PCM's currently being written to.");
-
-                DoConsoleInput();
-
-                AddUserMessage("Requesting graceful exit from server... please wait. WARNING: forcefully closing this window could cause damages to any PCM's currently being written to.");
+                Task.Run(() =>
+                {
+                    DoConsoleInput();
+                    if (!serverShutdownCts.IsCancellationRequested)
+                    {
+                        AddUserMessage("Server is still running, WARNING: forcefully closing this window could cause damages to any PCM's currently being written to.");
+                        DoConsoleInput();
+                    }
+                    RequestServerShutdown();
+                });
             }
 
-            // Wait on the pipe server for messages to get processed or a quit message to finish.
-            task.Wait();
+            // Wait until pipe server finishes or shutdown is requested.
+            try
+            {
+                task.Wait(serverShutdownCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // Clean shutdown requested via tray icon or control pipe.
+            }
+        }
+
+        private void SetConsoleVisible(bool visible)
+        {
+            var handle = GetConsoleWindow();
+            if (handle != IntPtr.Zero)
+            {
+                ShowWindow(handle, visible ? SW_SHOW : SW_HIDE);
+            }
+        }
+
+        private void ToggleConsoleVisibility()
+        {
+            var handle = GetConsoleWindow();
+            if (handle != IntPtr.Zero)
+            {
+                bool visible = IsWindowVisible(handle);
+                ShowWindow(handle, visible ? SW_HIDE : SW_SHOW);
+            }
+        }
+
+        private string HandleControlPipeCommand(string commandLine)
+        {
+            string cmd = commandLine.Trim().ToLowerInvariant();
+            switch (cmd)
+            {
+                case "ping":
+                    return $"pong|{CMD_BUILD_VERSION}|{IsWorkerBusy}";
+                case "cancel":
+                    return RequestCancelActiveOperation();
+                case "shutdown":
+                    Task.Run(() =>
+                    {
+                        Thread.Sleep(50);
+                        RequestServerShutdown();
+                    });
+                    return "shutdown|True";
+                default:
+                    return $"control_error|Unknown control command '{SanitizePipeField(commandLine)}'";
+            }
+        }
+
+        private string RequestCancelActiveOperation()
+        {
+            var cts = this.cancellationTokenSource;
+            if (cts != null && !cts.IsCancellationRequested)
+            {
+                try
+                {
+                    cts.Cancel();
+                    AddUserMessage("Cancellation requested.");
+                    return "cancel|True";
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            return "cancel|False|No active operation";
+        }
+
+        private void RequestServerShutdown()
+        {
+            if (serverShutdownCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            AddUserMessage("Shutting down PcmHammerCMD server...");
+            try { cancellationTokenSource?.Cancel(); } catch { }
+            try { serverShutdownCts.Cancel(); } catch { }
+            controlPipeServer?.Stop();
+            DisposeVehicle();
+            trayIcon?.Dispose();
         }
 
         private void SyncDeviceSettingsFromConfiguration()
@@ -184,7 +333,6 @@ namespace CMDVersion
         private void ListAvailableCommands()
         {
             AddLineBreakMessage("CommandLine commands:", ConsoleColor.DarkGreen, ConsoleColor.White);
-
             CommandLineOptionsExtra.PrintHelp();
 
             AddLineBreakMessage("CMD PcmHammer Pipe Commands:", ConsoleColor.DarkBlue, ConsoleColor.White);
@@ -217,41 +365,16 @@ namespace CMDVersion
                     AddLineBreakMessage(command.command + " " + command.description, ConsoleColor.DarkRed, ConsoleColor.Yellow);
                 }
             }
-
-            AddUserMessage("   ", false);
-            AddUserMessage("   ", false);
-            AddLineBreakMessage("Example Usage: ", ConsoleColor.Black, ConsoleColor.Green);
-            AddUserMessage("   ", false);
-            AddUserMessage("--dlist (Displays all valid device categories, types and com ports)", false);
-            AddUserMessage("   ", false);
-            AddUserMessage("Pick the ones that match your setup", false);
-            AddUserMessage("   ", false);
-            AddUserMessage("example:", false);
-            AddUserMessage("   ", false);
-            AddUserMessage("--dcat Serial", false);
-            AddUserMessage("--dtype ObdLink or AllPro", false);
-            AddUserMessage("--dcom COM1", false);
-            AddUserMessage("   ", false);
-            AddUserMessage("Now you can run any pipe command or have another program send a pipe command.", false);
-            AddUserMessage("example:", false);
-            AddUserMessage("   ", false);
-            AddUserMessage("read_entire path=C:\\Users\\-USERNAME-\\CMDHammer\\output.bin", false);
-            AddUserMessage("   ", false);
-            AddUserMessage("   ", false);
-            AddUserMessage("write_pcm path=C:\\Users\\-USERNAME-\\CMDHammer\\bin-you-want-to-write.bin;None", false);
-            AddUserMessage("(Replace 'None' with a valid write type: Full, Calibration, Compare, TestWrite, Parameters, OsPlusCalibrationPlusBoot)", false);
-            AddUserMessage("   ", false);
         }
 
         private void DoConsoleInput()
         {
             bool running = true;
-            while (running)
+            while (running && !serverShutdownCts.IsCancellationRequested)
             {
                 string? input = Console.ReadLine();
                 if (input == null)
                 {
-                    // Standard input closed (e.g. launched headless without console).
                     break;
                 }
 
@@ -303,10 +426,272 @@ namespace CMDVersion
             }
         }
 
+        private static string SanitizePipeField(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return string.Empty;
+            }
+
+            return text!.Replace("\r\n", " ").Replace("\r", " ").Replace("\n", " ").Replace("|", "/").Trim();
+        }
+
+        private void ClearOperationError()
+        {
+            lastOperationError = string.Empty;
+            lastUserMessage = string.Empty;
+        }
+
+        private void RecordOperationError(string message)
+        {
+            lastOperationError = SanitizePipeField(message);
+        }
+
+        private string GetEffectiveError(string fallback)
+        {
+            if (!string.IsNullOrEmpty(lastOperationError))
+            {
+                return lastOperationError;
+            }
+
+            if (!string.IsNullOrEmpty(lastUserMessage))
+            {
+                return SanitizePipeField(lastUserMessage);
+            }
+
+            return SanitizePipeField(fallback);
+        }
+
+        private static bool TryParsePcmType(string? value, out PcmType pcmType)
+        {
+            pcmType = PcmType.Undefined;
+            if (string.IsNullOrWhiteSpace(value) ||
+                string.Equals(value!.Trim(), "auto", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(value.Trim(), "none", StringComparison.OrdinalIgnoreCase))
+            {
+                pcmType = PcmType.Undefined;
+                return true;
+            }
+
+            return Enum.TryParse(value.Trim(), ignoreCase: true, out pcmType);
+        }
+
+        private static WriteType ParseWriteType(string typeData)
+        {
+            switch (typeData.Trim().ToLowerInvariant())
+            {
+                case "ospluscalibrationplusboot": return WriteType.OsPlusCalibrationPlusBoot;
+                case "calibration": return WriteType.Calibration;
+                case "parameters": return WriteType.Parameters;
+                case "full": return WriteType.Full;
+                case "testwrite": return WriteType.TestWrite;
+                case "compare": return WriteType.Compare;
+                default: return WriteType.None;
+            }
+        }
+
+        private static bool TryParseBool(string? value, out bool result)
+        {
+            result = false;
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            string v = value!.Trim().ToLowerInvariant();
+            if (v == "true" || v == "1" || v == "on" || v == "yes") { result = true; return true; }
+            if (v == "false" || v == "0" || v == "off" || v == "no") { result = false; return true; }
+            return false;
+        }
+
+        private Task<string> command_PingAsync(string payload, StreamWriter? writer)
+        {
+            return Task.FromResult($"pong|{CMD_BUILD_VERSION}|{IsWorkerBusy}");
+        }
+
+        private Task<string> command_CancelAsync(string payload, StreamWriter? writer)
+        {
+            return Task.FromResult(RequestCancelActiveOperation());
+        }
+
+        private Task<string> command_ShutdownAsync(string payload, StreamWriter? writer)
+        {
+            Task.Run(() =>
+            {
+                Thread.Sleep(50);
+                RequestServerShutdown();
+            });
+            return Task.FromResult("shutdown|True");
+        }
+
+        private Task<string> command_Set4xAsync(string payload, StreamWriter? writer)
+        {
+            if (!TryParseBool(payload, out bool enabled))
+            {
+                return Task.FromResult("set_4x|False|Expected True or False");
+            }
+
+            ENABLE_4X_OVERRIDE = enabled;
+            DeviceConfiguration.Settings.Enable4xReadWrite = enabled;
+            DeviceConfiguration.Save(this);
+            if (this.vehicle != null)
+            {
+                this.vehicle.Enable4xReadWrite = enabled;
+            }
+
+            AddUserMessage($"VPW 4X mode set to: {(enabled ? "Enabled" : "Disabled")}");
+            return Task.FromResult($"set_4x|True|{(enabled ? "Enabled" : "Disabled")}");
+        }
+
+        private Task<string> command_SetForceWriteAsync(string payload, StreamWriter? writer)
+        {
+            if (!TryParseBool(payload, out bool enabled))
+            {
+                return Task.FromResult("set_force_write|False|Expected True or False");
+            }
+
+            RuntimeSettings.ForceWriteAllSectors = enabled;
+            AddUserMessage($"ForceWriteAllSectors set to: {(enabled ? "Enabled" : "Disabled")}");
+            return Task.FromResult($"set_force_write|True|{(enabled ? "Enabled" : "Disabled")}");
+        }
+
+        private Task<string> command_SetKernelDirAsync(string payload, StreamWriter? writer)
+        {
+            if (string.IsNullOrWhiteSpace(payload))
+            {
+                return Task.FromResult($"set_kernel_dir|True|{KernelDirectory}");
+            }
+
+            string fullPath = Path.GetFullPath(payload.Trim());
+            if (!Directory.Exists(fullPath))
+            {
+                string err = $"Kernel directory not found: {fullPath}";
+                RecordOperationError(err);
+                return Task.FromResult($"set_kernel_dir|False|{SanitizePipeField(err)}");
+            }
+
+            KernelDirectory = fullPath;
+            AddUserMessage("Kernel directory set to: " + KernelDirectory);
+            return Task.FromResult($"set_kernel_dir|True|{KernelDirectory}");
+        }
+
+        private Task<string> command_SetLogStreamAsync(string payload, StreamWriter? writer)
+        {
+            if (!TryParseBool(payload, out bool enabled))
+            {
+                return Task.FromResult("set_log_stream|False|Expected True or False");
+            }
+
+            STREAM_LOGS_OVER_PIPE = enabled;
+            return Task.FromResult($"set_log_stream|True|{(enabled ? "Enabled" : "Disabled")}");
+        }
+
+        private Task<string> command_BypassChecksumsOnceAsync(string payload, StreamWriter? writer)
+        {
+            bypassChecksumsNextWrite = true;
+            AddUserMessage("WARNING: Checksum validation bypass armed for the NEXT write only.");
+            return Task.FromResult("bypass_checksums_once|True|Checksum validation will be bypassed for the NEXT write only");
+        }
+
+        private Task<string> command_ValidateFileAsync(string payload, StreamWriter? writer)
+        {
+            ClearOperationError();
+
+            string pathData = payload;
+            PcmType forcedPcmType = FORCED_PCM_TYPE;
+
+            if (payload.Contains(";"))
+            {
+                var parts = payload.Split(';');
+                pathData = parts[0];
+                if (parts.Length > 1 && !string.IsNullOrWhiteSpace(parts[1]))
+                {
+                    if (!TryParsePcmType(parts[1], out forcedPcmType))
+                    {
+                        string err = $"Unknown PCM type '{parts[1].Trim()}'.";
+                        RecordOperationError(err);
+                        return Task.FromResult($"validate_file|False|{SanitizePipeField(err)}");
+                    }
+                }
+            }
+
+            string path = pathData.StartsWith("path=", StringComparison.OrdinalIgnoreCase)
+                ? pathData.Substring(5)
+                : pathData;
+
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            {
+                string err = $"File not found: {path}";
+                RecordOperationError(err);
+                return Task.FromResult($"validate_file|False|{SanitizePipeField(err)}");
+            }
+
+            // Always run offline validation with IgnoreChecksums = false so the caller gets the truth.
+            bool previousIgnore = RuntimeSettings.IgnoreChecksums;
+            RuntimeSettings.IgnoreChecksums = false;
+            try
+            {
+                PcmPackage package = PackageStore.Load(path);
+                PackageImage? main = package.Controllers.SelectMany(c => c.Images).FirstOrDefault(i => i.Data != null);
+                if (main?.Data == null)
+                {
+                    string err = "File contains no readable PCM image.";
+                    RecordOperationError(err);
+                    return Task.FromResult($"validate_file|False|{SanitizePipeField(err)}");
+                }
+
+                PcmType? forcedArg = forcedPcmType != PcmType.Undefined ? forcedPcmType : (PcmType?)null;
+                var validator = new FileValidator(main.Data, this, forcedArg);
+                bool valid = validator.IdentifyAndValidate();
+                if (valid)
+                {
+                    PcmType detectedType = validator.GetFileType();
+                    uint osid = validator.GetOsidFromImage();
+                    return Task.FromResult($"validate_file|True|{detectedType}|{osid}");
+                }
+
+                return Task.FromResult($"validate_file|False|{GetEffectiveError("File checksum or format validation failed.")}");
+            }
+            catch (Exception ex)
+            {
+                RecordOperationError(ex.Message);
+                return Task.FromResult($"validate_file|False|{SanitizePipeField(ex.Message)}");
+            }
+            finally
+            {
+                RuntimeSettings.IgnoreChecksums = previousIgnore;
+            }
+        }
+
+        private Task<string> command_SetPcmTypeAsync(string payload, StreamWriter? writer)
+        {
+            if (TryParsePcmType(payload, out PcmType parsed))
+            {
+                FORCED_PCM_TYPE = parsed;
+                AddUserMessage($"Forced PCM type set to: {FORCED_PCM_TYPE}");
+                return Task.FromResult($"set_pcm_type|True|{FORCED_PCM_TYPE}");
+            }
+
+            string err = $"Unknown PCM type '{payload}'. Use get_pcm_types for valid values.";
+            RecordOperationError(err);
+            AddUserMessage(err);
+            return Task.FromResult($"set_pcm_type|False|{SanitizePipeField(err)}");
+        }
+
+        private Task<string> command_GetPcmTypesAsync(string payload, StreamWriter? writer)
+        {
+            var names = Enum.GetNames(typeof(PcmType));
+            return Task.FromResult("pcm_types|" + string.Join(",", names));
+        }
+
+        private Task<string> command_GetLastErrorAsync(string payload, StreamWriter? writer)
+        {
+            return Task.FromResult("last_error|" + SanitizePipeField(lastOperationError));
+        }
+
         private async Task<string> command_TestCurrentDeviceAsync(string payload, StreamWriter? writer)
         {
+            ClearOperationError();
             bool result = await ResetDevice();
-            return "status_device|" + result;
+            return result
+                ? "status_device|True"
+                : "status_device|False|" + GetEffectiveError("Unable to initialize device.");
         }
 
         public Task<string> command_SetCurrentDeviceAsync(string payload, StreamWriter? writer)
@@ -319,8 +704,6 @@ namespace CMDVersion
                 string type = parts[1].Trim();
                 string port = parts[2].Trim();
 
-                // Set type and port BEFORE category — OnSettingsChanged fires when DeviceCategory
-                // changes and immediately reads SerialPortDeviceType/SerialPort back.
                 DeviceConfiguration.Settings.J2534DeviceType = type;
                 DeviceConfiguration.Settings.SerialPortDeviceType = type;
                 DeviceConfiguration.Settings.SerialPort = port;
@@ -387,6 +770,48 @@ namespace CMDVersion
             return Task.FromResult(message);
         }
 
+        private async Task<string> command_IdentifyPcmAsync(string payload, StreamWriter? writer)
+        {
+            if (Interlocked.CompareExchange(ref activeOperation, 1, 0) != 0)
+            {
+                return "error_alreadybusy";
+            }
+
+            activePipeWriter = writer;
+            this.cancellationTokenSource = new CancellationTokenSource();
+            try
+            {
+                ClearOperationError();
+                if (!await ResetDevice() || this.vehicle == null)
+                {
+                    return "status_identify_pcm|False|" + GetEffectiveError("Device initialization failed.");
+                }
+
+                PcmIdentity? identity = await this.vehicle.ReadIdentity(this.cancellationTokenSource.Token);
+                if (identity == null)
+                {
+                    string err = "No PCM detected on VPW or CAN.";
+                    RecordOperationError(err);
+                    return "status_identify_pcm|False|" + err;
+                }
+
+                var sanitizedLines = identity.Lines.Select(SanitizePipeField).Where(l => !string.IsNullOrEmpty(l));
+                return "status_identify_pcm|True|" + string.Join(";;", sanitizedLines);
+            }
+            catch (Exception ex)
+            {
+                RecordOperationError(ex.Message);
+                return "status_identify_pcm|False|" + SanitizePipeField(ex.Message);
+            }
+            finally
+            {
+                this.cancellationTokenSource.Dispose();
+                this.cancellationTokenSource = null;
+                activePipeWriter = null;
+                Interlocked.Exchange(ref activeOperation, 0);
+            }
+        }
+
         private async Task<string> command_Read_PropertiesAsync(string payload, StreamWriter? writer)
         {
             if (Interlocked.CompareExchange(ref activeOperation, 1, 0) != 0)
@@ -395,12 +820,14 @@ namespace CMDVersion
                 return "error_alreadybusy";
             }
 
+            activePipeWriter = writer;
             try
             {
+                ClearOperationError();
                 STATUS_PCM_PROPS = "";
                 if (!await ResetDevice() || this.vehicle == null)
                 {
-                    return "status_read_properties|FAIL";
+                    return "status_read_properties|FAIL|" + GetEffectiveError("Device initialization failed.");
                 }
 
                 Task readPropsTask = ReadPropertiesInternalAsync();
@@ -419,16 +846,14 @@ namespace CMDVersion
             }
             finally
             {
+                activePipeWriter = null;
                 Interlocked.Exchange(ref activeOperation, 0);
             }
         }
 
         private async Task ReadPropertiesInternalAsync()
         {
-            if (this.vehicle == null)
-            {
-                return;
-            }
+            if (this.vehicle == null) return;
 
             try
             {
@@ -462,91 +887,38 @@ namespace CMDVersion
                 if (pcmInfo != null && pcmInfo.HardwareType != PcmType.BlackBox)
                 {
                     var calResponse = await this.vehicle.QueryCalibrationId();
-                    if (calResponse.Status == ResponseStatus.Success)
-                    {
-                        this.AddUserMessage("Calibration ID: " + calResponse.Value.ToString());
-                        STATUS_PCM_PROPS += "|" + calResponse.Value.ToString();
-                    }
-                    else
-                    {
-                        this.AddUserMessage("Calibration ID query failed: " + calResponse.Status.ToString());
-                        STATUS_PCM_PROPS += "|FAIL";
-                    }
+                    STATUS_PCM_PROPS += calResponse.Status == ResponseStatus.Success ? "|" + calResponse.Value : "|FAIL";
                 }
 
                 if (pcmInfo != null && pcmInfo.HardwareType != PcmType.P10 && pcmInfo.HardwareType != PcmType.P12 && pcmInfo.HardwareType != PcmType.E54)
                 {
                     var hardwareResponse = await this.vehicle.QueryHardwareId();
-                    if (hardwareResponse.Status == ResponseStatus.Success)
-                    {
-                        this.AddUserMessage("Hardware ID: " + hardwareResponse.Value.ToString());
-                        STATUS_PCM_PROPS += "|" + hardwareResponse.Value.ToString();
-                    }
-                    else
-                    {
-                        this.AddUserMessage("Hardware ID query failed: " + hardwareResponse.Status.ToString());
-                        STATUS_PCM_PROPS += "|FAIL";
-                    }
+                    STATUS_PCM_PROPS += hardwareResponse.Status == ResponseStatus.Success ? "|" + hardwareResponse.Value : "|FAIL";
                 }
 
                 if (pcmInfo != null && pcmInfo.HardwareType != PcmType.BlackBox)
                 {
                     var serialResponse = await this.vehicle.QuerySerial();
-                    if (serialResponse.Status == ResponseStatus.Success)
-                    {
-                        this.AddUserMessage("Serial Number: " + serialResponse.Value.ToString());
-                        STATUS_PCM_PROPS += "|" + serialResponse.Value.ToString();
-                    }
-                    else
-                    {
-                        this.AddUserMessage("Serial Number query failed: " + serialResponse.Status.ToString());
-                        STATUS_PCM_PROPS += "|FAIL";
-                    }
+                    STATUS_PCM_PROPS += serialResponse.Status == ResponseStatus.Success ? "|" + serialResponse.Value : "|FAIL";
                 }
 
                 if (pcmInfo != null && pcmInfo.HardwareType != PcmType.P04 && pcmInfo.HardwareType != PcmType.P04_Early && pcmInfo.HardwareType != PcmType.P08)
                 {
                     var bccResponse = await this.vehicle.QueryBCC();
-                    if (bccResponse.Status == ResponseStatus.Success)
-                    {
-                        this.AddUserMessage("Broad Cast Code: " + bccResponse.Value.ToString());
-                        STATUS_PCM_PROPS += "|" + bccResponse.Value.ToString();
-                    }
-                    else
-                    {
-                        this.AddUserMessage("BCC query failed: " + bccResponse.Status.ToString());
-                        STATUS_PCM_PROPS += "|FAIL";
-                    }
+                    STATUS_PCM_PROPS += bccResponse.Status == ResponseStatus.Success ? "|" + bccResponse.Value : "|FAIL";
                 }
 
                 var mecResponse = await this.vehicle.QueryMEC();
-                if (mecResponse.Status == ResponseStatus.Success)
-                {
-                    this.AddUserMessage("MEC: " + mecResponse.Value.ToString());
-                    STATUS_PCM_PROPS += "|" + mecResponse.Value.ToString();
-                }
-                else
-                {
-                    this.AddUserMessage("MEC query failed: " + mecResponse.Status.ToString());
-                    STATUS_PCM_PROPS += "|FAIL";
-                }
+                STATUS_PCM_PROPS += mecResponse.Status == ResponseStatus.Success ? "|" + mecResponse.Value : "|FAIL";
 
                 var voltageResponse = await this.vehicle.QueryVoltage();
-                if (voltageResponse.Status == ResponseStatus.Success)
-                {
-                    this.AddUserMessage("Voltage: " + voltageResponse.Value.ToString());
-                    STATUS_PCM_PROPS += "|" + voltageResponse.Value.ToString();
-                }
-                else
-                {
-                    this.AddUserMessage("Voltage query failed: " + voltageResponse.Status.ToString());
-                    STATUS_PCM_PROPS += "|FAIL";
-                }
+                STATUS_PCM_PROPS += voltageResponse.Status == ResponseStatus.Success ? "|" + voltageResponse.Value : "|FAIL";
 
                 STATUS_PCM_PROPS += "DONE";
             }
             catch (Exception exception)
             {
+                RecordOperationError(exception.Message);
                 this.AddUserMessage(exception.Message);
                 this.AddDebugMessage(exception.ToString());
                 STATUS_PCM_PROPS += "DONE";
@@ -561,11 +933,17 @@ namespace CMDVersion
                 return "error_alreadybusy";
             }
 
+            activePipeWriter = writer;
+            bool ignoreChecksums = bypassChecksumsNextWrite;
+            bypassChecksumsNextWrite = false; // consume one-shot immediately
+
             try
             {
+                ClearOperationError();
                 string path_data = payload;
                 string typeData = WriteType.None.ToString().ToLowerInvariant();
-                string binVin = string.Empty; // BIN's embedded VIN, 3rd payload segment
+                string binVin = string.Empty;
+                PcmType forcedPcmType = FORCED_PCM_TYPE;
                 AddUserMessage("Attempting write... Payload: " + payload);
 
                 if (payload.Contains(";"))
@@ -580,11 +958,28 @@ namespace CMDVersion
                     {
                         binVin = splload[2].Trim().ToUpperInvariant();
                     }
+                    if (splload.Length > 3 && !string.IsNullOrWhiteSpace(splload[3]))
+                    {
+                        if (!TryParsePcmType(splload[3], out forcedPcmType))
+                        {
+                            string err = $"Unknown PCM type '{splload[3].Trim()}'.";
+                            RecordOperationError(err);
+                            AddUserMessage(err);
+                            return "status_write_entire|completed_fail|" + SanitizePipeField(err);
+                        }
+                        AddUserMessage($"Using forced PCM type: {forcedPcmType}");
+                    }
+                    if (splload.Length > 4 && string.Equals(splload[4].Trim(), "ignore_checksums", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ignoreChecksums = true;
+                    }
                 }
 
                 if (!path_data.StartsWith("path="))
                 {
-                    return "status_write_entire|completed_fail";
+                    string err = "Missing 'path=' prefix in write_pcm payload.";
+                    RecordOperationError(err);
+                    return "status_write_entire|completed_fail|" + SanitizePipeField(err);
                 }
 
                 string path = path_data.Replace("path=", "");
@@ -593,13 +988,10 @@ namespace CMDVersion
 
                 if (!await ResetDevice() || this.vehicle == null)
                 {
-                    return "status_write_entire|completed_fail";
+                    return "status_write_entire|completed_fail|" + GetEffectiveError("Device initialization failed.");
                 }
 
                 // ── VIN Guard ────────────────────────────────────────────────────
-                // Enforce VIN safety before ANY write reaches the ECU.
-                // 1. Always block the template placeholder VIN (1MTPL00S00X000067).
-                // 2. Query the live ECU VIN and block if it doesn't match the BIN VIN.
                 const string TempVin = "1MTPL00S00X000067";
                 if (!string.IsNullOrEmpty(binVin))
                 {
@@ -642,62 +1034,106 @@ namespace CMDVersion
                 }
                 // ── End VIN Guard ────────────────────────────────────────────────
 
-                WriteType wtype = WriteType.None;
-                string strres = "Performing a write...";
-                switch (typeData)
-                {
-                    case "ospluscalibrationplusboot":
-                        strres = "Executing write os + calibration + boot...";
-                        wtype = WriteType.OsPlusCalibrationPlusBoot;
-                        break;
-                    case "calibration":
-                        strres = "Executing write calibration...";
-                        wtype = WriteType.Calibration;
-                        break;
-                    case "parameters":
-                        strres = "Executing write parameters...";
-                        wtype = WriteType.Parameters;
-                        break;
-                    case "full":
-                        strres = "Executing write entire...";
-                        wtype = WriteType.Full;
-                        break;
-                    case "testwrite":
-                        strres = "Executing test write...";
-                        wtype = WriteType.TestWrite;
-                        break;
-                    case "compare":
-                        strres = "Executing compare...";
-                        wtype = WriteType.Compare;
-                        break;
-                }
-                AddUserMessage(strres);
-
+                WriteType wtype = ParseWriteType(typeData);
                 if (wtype == WriteType.None)
                 {
-                    AddUserMessage("Write canceled: invalid or unspecified write type.");
-                    return "status_write_entire|completed_fail";
+                    string err = "Write canceled: invalid or unspecified write type.";
+                    RecordOperationError(err);
+                    AddUserMessage(err);
+                    return "status_write_entire|completed_fail|" + SanitizePipeField(err);
                 }
 
-                Task<bool> writeTask = Task.Run(() => ExecuteWriteAsync(wtype, path));
+                AddUserMessage($"Executing write ({wtype})...");
+
+                Task<bool> writeTask = Task.Run(() => ExecuteWriteAsync(wtype, path, forcedPcmType, isRecovery: false, ignoreChecksums));
                 bool success = await AwaitWithPipeProgressAsync(writeTask, writer, "status_write_entire");
-                return success ? "status_write_entire|completed_success" : "status_write_entire|completed_fail";
+                return success
+                    ? "status_write_entire|completed_success"
+                    : "status_write_entire|completed_fail|" + GetEffectiveError("Write failed.");
             }
             finally
             {
+                RuntimeSettings.IgnoreChecksums = false;
+                activePipeWriter = null;
                 Interlocked.Exchange(ref activeOperation, 0);
             }
         }
 
-        private async Task<bool> ExecuteWriteAsync(WriteType writeType, string path)
+        private async Task<string> command_RecoveryWriteAsync(string payload, StreamWriter? writer)
+        {
+            if (Interlocked.CompareExchange(ref activeOperation, 1, 0) != 0)
+            {
+                return "error_alreadybusy";
+            }
+
+            activePipeWriter = writer;
+            bool ignoreChecksums = bypassChecksumsNextWrite;
+            bypassChecksumsNextWrite = false;
+
+            try
+            {
+                ClearOperationError();
+                var parts = payload.Split(';');
+                if (parts.Length < 3 || !parts[0].StartsWith("path="))
+                {
+                    string err = "Expected payload 'path=<file>;<writeType>;<PcmType>[;ignore_checksums]'";
+                    RecordOperationError(err);
+                    return "status_write_entire|completed_fail|" + SanitizePipeField(err);
+                }
+
+                string path = parts[0].Replace("path=", "");
+                WriteType wtype = ParseWriteType(parts[1]);
+                if (wtype == WriteType.None)
+                {
+                    string err = $"Invalid write type '{parts[1]}'.";
+                    RecordOperationError(err);
+                    return "status_write_entire|completed_fail|" + SanitizePipeField(err);
+                }
+
+                if (!TryParsePcmType(parts[2], out PcmType pcmType) || pcmType == PcmType.Undefined)
+                {
+                    string err = $"Recovery write requires a valid PcmType, got '{parts[2]}'.";
+                    RecordOperationError(err);
+                    return "status_write_entire|completed_fail|" + SanitizePipeField(err);
+                }
+
+                if (parts.Length > 3 && string.Equals(parts[3].Trim(), "ignore_checksums", StringComparison.OrdinalIgnoreCase))
+                {
+                    ignoreChecksums = true;
+                }
+
+                if (!await ResetDevice() || this.vehicle == null)
+                {
+                    return "status_write_entire|completed_fail|" + GetEffectiveError("Device initialization failed.");
+                }
+
+                AddUserMessage($"Executing recovery write ({wtype}, {pcmType})...");
+
+                Task<bool> writeTask = Task.Run(() => ExecuteWriteAsync(wtype, path, pcmType, isRecovery: true, ignoreChecksums));
+                bool success = await AwaitWithPipeProgressAsync(writeTask, writer, "status_write_entire");
+                return success
+                    ? "status_write_entire|completed_success"
+                    : "status_write_entire|completed_fail|" + GetEffectiveError("Recovery write failed.");
+            }
+            finally
+            {
+                RuntimeSettings.IgnoreChecksums = false;
+                activePipeWriter = null;
+                Interlocked.Exchange(ref activeOperation, 0);
+            }
+        }
+
+        private async Task<bool> ExecuteWriteAsync(WriteType writeType, string path, PcmType forcedPcmType, bool isRecovery, bool ignoreChecksums)
         {
             using (new AwayMode())
             {
                 this.cancellationTokenSource = new CancellationTokenSource();
+                RuntimeSettings.IgnoreChecksums = ignoreChecksums;
                 try
                 {
                     if (this.vehicle == null)
                     {
+                        RecordOperationError("Abort: Vehicle is null.");
                         AddUserMessage("Abort: Vehicle IS NULL");
                         return false;
                     }
@@ -710,16 +1146,24 @@ namespace CMDVersion
                         PromptForYesNoAsync,
                         this.cancellationTokenSource.Token);
 
-                    return await writeManager.Write(path);
+                    if (isRecovery)
+                    {
+                        PcmPackage package = PackageStore.Load(path);
+                        return await writeManager.RecoveryWrite(package, forcedPcmType);
+                    }
+
+                    return await writeManager.Write(path, forcedPcmType);
                 }
                 catch (Exception exception)
                 {
+                    RecordOperationError("Write failed: " + exception.Message);
                     AddUserMessage("Write failed: " + exception.Message);
                     AddDebugMessage(exception.ToString());
                     return false;
                 }
                 finally
                 {
+                    RuntimeSettings.IgnoreChecksums = false;
                     this.cancellationTokenSource.Dispose();
                     this.cancellationTokenSource = null;
                 }
@@ -734,35 +1178,109 @@ namespace CMDVersion
                 return "error_alreadybusy";
             }
 
+            activePipeWriter = writer;
             try
             {
-                if (!payload.StartsWith("path="))
+                ClearOperationError();
+                string path_data = payload;
+                PcmType forcedPcmType = FORCED_PCM_TYPE;
+
+                if (payload.Contains(";"))
                 {
-                    return "status_read_entire|completed_fail";
+                    var parts = payload.Split(';');
+                    path_data = parts[0];
+                    if (parts.Length > 1 && !string.IsNullOrWhiteSpace(parts[1]))
+                    {
+                        if (!TryParsePcmType(parts[1], out forcedPcmType))
+                        {
+                            string err = $"Unknown PCM type '{parts[1].Trim()}'.";
+                            RecordOperationError(err);
+                            AddUserMessage(err);
+                            return "status_read_entire|completed_fail|" + SanitizePipeField(err);
+                        }
+                        AddUserMessage($"Using forced PCM type: {forcedPcmType}");
+                    }
                 }
 
-                string path = payload.Replace("path=", "");
+                if (!path_data.StartsWith("path="))
+                {
+                    string err = "Missing 'path=' prefix in read_entire payload.";
+                    RecordOperationError(err);
+                    return "status_read_entire|completed_fail|" + SanitizePipeField(err);
+                }
+
+                string path = path_data.Replace("path=", "");
                 PATH_SAVE_PCM_IMAGE = path;
                 AddUserMessage("Setting PCM Image Save File Path: " + path);
 
                 if (!await ResetDevice() || this.vehicle == null)
                 {
-                    return "status_read_entire|completed_fail";
+                    return "status_read_entire|completed_fail|" + GetEffectiveError("Device initialization failed.");
                 }
 
                 AddUserMessage("Executing read entire...");
 
-                Task<bool> readTask = Task.Run(() => ExecuteReadAsync(path));
+                Task<bool> readTask = Task.Run(() => ExecuteReadAsync(path, forcedPcmType, isRecovery: false));
                 bool success = await AwaitWithPipeProgressAsync(readTask, writer, "status_read_entire");
-                return success ? "status_read_entire|completed_success" : "status_read_entire|completed_fail";
+                return success
+                    ? "status_read_entire|completed_success"
+                    : "status_read_entire|completed_fail|" + GetEffectiveError("Read failed.");
             }
             finally
             {
+                activePipeWriter = null;
                 Interlocked.Exchange(ref activeOperation, 0);
             }
         }
 
-        private async Task<bool> ExecuteReadAsync(string path)
+        private async Task<string> command_RecoveryReadAsync(string payload, StreamWriter? writer)
+        {
+            if (Interlocked.CompareExchange(ref activeOperation, 1, 0) != 0)
+            {
+                return "error_alreadybusy";
+            }
+
+            activePipeWriter = writer;
+            try
+            {
+                ClearOperationError();
+                var parts = payload.Split(';');
+                if (parts.Length < 2 || !parts[0].StartsWith("path="))
+                {
+                    string err = "Expected payload 'path=<file>;<PcmType>'";
+                    RecordOperationError(err);
+                    return "status_read_entire|completed_fail|" + SanitizePipeField(err);
+                }
+
+                string path = parts[0].Replace("path=", "");
+                if (!TryParsePcmType(parts[1], out PcmType pcmType) || pcmType == PcmType.Undefined)
+                {
+                    string err = $"Recovery read requires a valid PcmType, got '{parts[1]}'.";
+                    RecordOperationError(err);
+                    return "status_read_entire|completed_fail|" + SanitizePipeField(err);
+                }
+
+                if (!await ResetDevice() || this.vehicle == null)
+                {
+                    return "status_read_entire|completed_fail|" + GetEffectiveError("Device initialization failed.");
+                }
+
+                AddUserMessage($"Executing recovery read ({pcmType})...");
+
+                Task<bool> readTask = Task.Run(() => ExecuteReadAsync(path, pcmType, isRecovery: true));
+                bool success = await AwaitWithPipeProgressAsync(readTask, writer, "status_read_entire");
+                return success
+                    ? "status_read_entire|completed_success"
+                    : "status_read_entire|completed_fail|" + GetEffectiveError("Recovery read failed.");
+            }
+            finally
+            {
+                activePipeWriter = null;
+                Interlocked.Exchange(ref activeOperation, 0);
+            }
+        }
+
+        private async Task<bool> ExecuteReadAsync(string path, PcmType forcedPcmType, bool isRecovery)
         {
             using (new AwayMode())
             {
@@ -771,12 +1289,12 @@ namespace CMDVersion
                 {
                     if (this.vehicle == null)
                     {
+                        RecordOperationError("Abort: Vehicle is null.");
                         AddUserMessage("Abort: Vehicle IS NULL");
                         return false;
                     }
 
-                    PcmType forcedPcmType = PcmType.Undefined;
-                    if (FALLBACK_OPERATING_SYSTEM_ID != 0)
+                    if (forcedPcmType == PcmType.Undefined && FALLBACK_OPERATING_SYSTEM_ID != 0)
                     {
                         forcedPcmType = new OSIDInfo(FALLBACK_OPERATING_SYSTEM_ID).HardwareType;
                     }
@@ -792,13 +1310,22 @@ namespace CMDVersion
                         PromptForYesNoAsync,
                         this.cancellationTokenSource.Token);
 
-                    if (string.Equals(path, "STREAM", StringComparison.OrdinalIgnoreCase))
+                    if (isRecovery)
                     {
-                        Stream? stream = await readManager.Read((IProgress<ProgressUpdate>?)null, forcedPcmType);
-                        if (stream == null)
+                        PcmPackage? package = await readManager.RecoveryRead(forcedPcmType);
+                        if (package == null)
                         {
                             return false;
                         }
+                        AddUserMessage("Saving recovery contents to " + path);
+                        PackageStore.Save(path, package);
+                        return true;
+                    }
+
+                    if (string.Equals(path, "STREAM", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Stream? stream = await readManager.Read((IProgress<ProgressUpdate>?)null, forcedPcmType);
+                        if (stream == null) return false;
 
                         read_memoryStream?.Dispose();
                         read_memoryStream = new MemoryStream();
@@ -811,6 +1338,7 @@ namespace CMDVersion
                 }
                 catch (Exception exception)
                 {
+                    RecordOperationError("Read failed: " + exception.Message);
                     AddUserMessage("Read failed: " + exception.Message);
                     AddDebugMessage(exception.ToString());
                     return false;
@@ -847,27 +1375,22 @@ namespace CMDVersion
 
         private Task AlertAsync(string msg, string title)
         {
-            AddUserMessage($"[{title}] {msg}");
+            string formatted = $"[{title}] {msg}";
+            RecordOperationError(formatted);
+            AddUserMessage(formatted);
             return Task.CompletedTask;
         }
 
         private Task<bool> PromptForYesNoAsync(string msg, string title)
         {
             AddUserMessage($"[{title}] {msg}");
-            if (BYPASS_INDEV_PCM_SUPPORT)
-            {
-                AddUserMessage("Auto-proceeding (BYPASS_INDEV_PCM_SUPPORT=true).");
-                return Task.FromResult(true);
-            }
-
             AddUserMessage("Auto-proceeding in headless CMD mode.");
             return Task.FromResult(true);
         }
 
         public void SendPipeMessage(StreamWriter writer, string message)
         {
-            writer.WriteLine(message);
-            writer.Flush();
+            WritePipeLineSafe(writer, message);
         }
 
         public void RegisterPipeCommand(string command, string desc, Func<string, StreamWriter?, Task<string>> method)
@@ -881,7 +1404,7 @@ namespace CMDVersion
             string payload_data = "";
             if (message.Contains("|"))
             {
-                payload = message.Split('|');
+                payload = message.Split(new[] { '|' }, 2);
                 if (payload.Length > 1)
                 {
                     payload_data = payload[1];
@@ -899,9 +1422,6 @@ namespace CMDVersion
             return null;
         }
 
-        /// <summary>
-        /// Main program initialization: welcome message, resets status, processes command line arguments.
-        /// </summary>
         public void MainNoForm_Init()
         {
             AddUserMessage(GetAppNameAndVersion());
@@ -937,10 +1457,43 @@ namespace CMDVersion
                     success = true;
                 }
 
+                if (o.Disable4x)
+                {
+                    ENABLE_4X_OVERRIDE = false;
+                    AddUserMessage("VPW 4X disabled via --disable-4x.");
+                    success = true;
+                }
+
+                if (o.ForceWriteAllSectors)
+                {
+                    RuntimeSettings.ForceWriteAllSectors = true;
+                    AddUserMessage("ForceWriteAllSectors enabled via --force.");
+                    success = true;
+                }
+
                 if (!string.IsNullOrWhiteSpace(o.KernelDir))
                 {
                     KernelDirectory = Path.GetFullPath(o.KernelDir);
                     AddUserMessage("Set kernel directory to " + KernelDirectory);
+                    success = true;
+                }
+
+                if (o.ForcePcm == "")
+                {
+                    AddUserMessage("Current forced PCM type is: " + FORCED_PCM_TYPE);
+                    success = true;
+                }
+                else if (o.ForcePcm != null)
+                {
+                    if (TryParsePcmType(o.ForcePcm, out PcmType parsedPcm))
+                    {
+                        FORCED_PCM_TYPE = parsedPcm;
+                        AddUserMessage("Set forced PCM type to " + FORCED_PCM_TYPE);
+                    }
+                    else
+                    {
+                        AddUserMessage($"Unknown PCM type '{o.ForcePcm}'. Valid values: {string.Join(", ", Enum.GetNames(typeof(PcmType)))}");
+                    }
                     success = true;
                 }
 
@@ -1115,6 +1668,7 @@ namespace CMDVersion
 
             if (device == null)
             {
+                RecordOperationError($"No device selected or unable to open device ({DEVICE_CAT} / {DEVICE_TYPE} / {DEVICE_COM_PORT}).");
                 LogMessage_YoSelectADifferentDevice();
                 return false;
             }
@@ -1159,25 +1713,36 @@ namespace CMDVersion
 
                 if (!initializationTask.Result)
                 {
-                    this.AddUserMessage("Unable to initialize " + this.vehicle.DeviceDescription);
+                    string err = "Unable to initialize " + this.vehicle.DeviceDescription;
+                    RecordOperationError(err);
+                    this.AddUserMessage(err);
                     LogMessage_YoSelectADifferentDevice();
                     return false;
                 }
             }
             catch (Exception exception)
             {
+                string err = "Unable to initialize " + this.vehicle.DeviceDescription + ": " + exception.Message;
+                RecordOperationError(err);
                 this.AddUserMessage("Unable to initialize " + this.vehicle.DeviceDescription);
                 this.AddDebugMessage(exception.ToString());
                 LogMessage_YoSelectADifferentDevice();
                 return false;
             }
 
-            if (!this.vehicle.Supports4X)
+            if (ENABLE_4X_OVERRIDE.HasValue)
             {
-                DeviceConfiguration.Settings.Enable4xReadWrite = true;
-                DeviceConfiguration.Save(this);
+                this.vehicle.Enable4xReadWrite = ENABLE_4X_OVERRIDE.Value;
             }
-            this.vehicle.Enable4xReadWrite = DeviceConfiguration.Settings.Enable4xReadWrite;
+            else
+            {
+                if (!this.vehicle.Supports4X)
+                {
+                    DeviceConfiguration.Settings.Enable4xReadWrite = true;
+                    DeviceConfiguration.Save(this);
+                }
+                this.vehicle.Enable4xReadWrite = DeviceConfiguration.Settings.Enable4xReadWrite;
+            }
 
             CURRENT_VALID_DEVICE = this.vehicle.DeviceDescription;
             return true;
@@ -1195,9 +1760,12 @@ namespace CMDVersion
         public void Dispose()
         {
             DeviceConfiguration.Settings.PropertyChanged -= OnSettingsChanged;
+            controlPipeServer?.Dispose();
+            trayIcon?.Dispose();
             DisposeVehicle();
             read_memoryStream?.Dispose();
             read_memoryStream = null;
+            serverShutdownCts.Dispose();
         }
 
         public void LogMessage_YoSelectADifferentDevice()
@@ -1206,25 +1774,10 @@ namespace CMDVersion
             AddUserMessage("Select another device.");
         }
 
-        public void StatusUpdateActivity(string activity)
-        {
-            STATUS_ACTIVITY = activity ?? string.Empty;
-        }
-
-        public void StatusUpdateTimeRemaining(string remaining)
-        {
-            STATUS_TIME_REMAINING = remaining ?? string.Empty;
-        }
-
-        public void StatusUpdatePercentDone(string percent)
-        {
-            STATUS_PERCENT_DONE = percent ?? string.Empty;
-        }
-
-        public void StatusUpdateRetryCount(string retries)
-        {
-            STATUS_RETRIES = retries ?? string.Empty;
-        }
+        public void StatusUpdateActivity(string activity) => STATUS_ACTIVITY = activity ?? string.Empty;
+        public void StatusUpdateTimeRemaining(string remaining) => STATUS_TIME_REMAINING = remaining ?? string.Empty;
+        public void StatusUpdatePercentDone(string percent) => STATUS_PERCENT_DONE = percent ?? string.Empty;
+        public void StatusUpdateRetryCount(string retries) => STATUS_RETRIES = retries ?? string.Empty;
 
         public void StatusUpdateProgressBar(double completed, bool visible)
         {
@@ -1257,6 +1810,11 @@ namespace CMDVersion
 
         public void AddUserMessage(string message)
         {
+            if (!string.IsNullOrWhiteSpace(message))
+            {
+                lastUserMessage = message;
+            }
+
             string timestamp = DateTime.Now.ToString("hh:mm:ss:fff");
             var bgCol = Console.BackgroundColor;
             var fgCol = Console.ForegroundColor;
@@ -1273,6 +1831,17 @@ namespace CMDVersion
             Console.BackgroundColor = ConsoleColor.Black;
             Console.ForegroundColor = ConsoleColor.White;
             Console.Write(Environment.NewLine);
+
+            // Optional real-time log streaming over active pipe connection
+            var writer = activePipeWriter;
+            if (STREAM_LOGS_OVER_PIPE && writer != null && !string.IsNullOrWhiteSpace(message))
+            {
+                try
+                {
+                    WritePipeLineSafe(writer, $"log|{timestamp}|{SanitizePipeField(message)}");
+                }
+                catch { }
+            }
         }
 
         public void AddUserMessage(string message, bool showTimeStamp)

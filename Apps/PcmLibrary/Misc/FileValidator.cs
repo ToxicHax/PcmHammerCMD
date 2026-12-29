@@ -141,6 +141,12 @@ namespace PcmHacking
                     return false;
                 }
 
+                if (RuntimeSettings.IgnoreChecksums)
+                {
+                    logger.AddUserMessage("WARNING: Checksum validation bypassed (IgnoreChecksums=true).");
+                    return true;
+                }
+
                 return this.ValidateChecksums(type);
             }
             catch (Exception exception)

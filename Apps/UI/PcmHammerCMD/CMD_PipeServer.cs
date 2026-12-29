@@ -7,31 +7,53 @@ namespace CMDVersion
 {
     public class CMD_PipeServer
     {
+        public const string MainPipeName = "cmd_pcmhammer_pipe";
+
         private readonly IPipeCallback pipeCallback;
+        private readonly CancellationToken shutdownToken;
         private int restartCount = 0;
 
-        public CMD_PipeServer(IPipeCallback pipeCallback)
+        public CMD_PipeServer(IPipeCallback pipeCallback, CancellationToken shutdownToken = default)
         {
             this.pipeCallback = pipeCallback;
+            this.shutdownToken = shutdownToken;
             StartupPipe();
         }
 
         private void StartupPipe()
         {
-            while (restartCount <= 64)
+            while (restartCount <= 64 && !shutdownToken.IsCancellationRequested)
             {
-                using (var pipeServer = new NamedPipeServerStream("cmd_pcmhammer_pipe", PipeDirection.InOut))
+                try
                 {
-                    Log("CMD Pipe server running..");
-
-                    try
+                    using (var pipeServer = new NamedPipeServerStream(
+                        MainPipeName,
+                        PipeDirection.InOut,
+                        1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous))
                     {
+                        Log("CMD Pipe server running..");
                         HandlePipe(pipeServer);
                     }
-                    catch (IOException e) // disconnected or other error
+                }
+                catch (OperationCanceledException)
+                {
+                    Log("CMD Pipe server shutting down.");
+                    return;
+                }
+                catch (IOException e)
+                {
+                    if (shutdownToken.IsCancellationRequested)
                     {
-                        Log("error: " + e.Message);
+                        return;
                     }
+                    Log("error: " + e.Message);
+                }
+
+                if (shutdownToken.IsCancellationRequested)
+                {
+                    return;
                 }
 
                 restartCount++;
@@ -46,21 +68,21 @@ namespace CMDVersion
 
         public void ReturnMessage(string? message, StreamWriter writer)
         {
-            writer.WriteLine(message ?? string.Empty);
-            writer.Flush();
+            CMD_MainNoForm.WritePipeLineSafe(writer, message ?? string.Empty);
         }
 
         private void HandlePipe(NamedPipeServerStream pipeServer)
         {
+            pipeServer.WaitForConnectionAsync(shutdownToken).GetAwaiter().GetResult();
+
             using (var reader = new StreamReader(pipeServer))
             using (var writer = new StreamWriter(pipeServer))
             {
                 var running = true;
-                pipeServer.WaitForConnection();
-                writer.WriteLine("server_handshake");
+                CMD_MainNoForm.WritePipeLineSafe(writer, "server_handshake");
                 Log("CMD Client connected, sending handshake");
-                writer.Flush();
-                while (running)
+
+                while (running && !shutdownToken.IsCancellationRequested)
                 {
                     try
                     {
@@ -70,7 +92,6 @@ namespace CMDVersion
                         {
                             if (message != "quit")
                             {
-                                // Blocking until we get result
                                 var reply = pipeCallback.ProcessPipeMessage(writer, message).GetAwaiter().GetResult();
                                 ReturnMessage(reply, writer);
                             }
@@ -81,7 +102,6 @@ namespace CMDVersion
                         }
                         else
                         {
-                            // Client disconnected (EOF)
                             running = false;
                         }
                     }

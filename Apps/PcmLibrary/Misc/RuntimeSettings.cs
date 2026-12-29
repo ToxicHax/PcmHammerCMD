@@ -31,5 +31,12 @@ namespace PcmHacking
         /// default. Always starts false; it is never saved to disk.
         /// </summary>
         public static bool AllowModuleImport { get; set; }
+
+        /// <summary>
+        /// When true, FileValidator skips checksum verification during writes.
+        /// WARNING: Writing a file with invalid checksums will usually brick the PCM.
+        /// Always starts false; it is never saved to disk.
+        /// </summary>
+        public static bool IgnoreChecksums { get; set; }
     }
 }
