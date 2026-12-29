@@ -215,7 +215,7 @@ Arms a **one-shot** checksum bypass for the **next write only** (`write_pcm` or 
   write_pcm|path=<file_path>;<WriteType>[;<BinVIN>[;<PcmType>[;ignore_checksums]]]
   ```
   - **`<WriteType>`** (case-insensitive): `Full`, `Calibration`, `Parameters`, `OsPlusCalibrationPlusBoot`, `TestWrite`, `Compare`.
-  - **`<BinVIN>`** *(optional)*: Enables VIN Guard. Blocks placeholder VIN `1MTPL00S00X000067` and any mismatch against the live ECU VIN, returning `status_write_entire|VIN_MISMATCH <ecuVin>`. Leave empty (`;;P59`) to skip VIN Guard.
+  - **`<BinVIN>`** *(optional)*: Enables VIN Guard. Checks `<BinVIN>` against every VIN listed in `vinguard.txt` (next to `PcmHammerCMD.exe`, auto-created with `1MTPL00S00X000067` if missing) and against the live ECU VIN, returning `status_write_entire|VIN_MISMATCH <ecuVin>` if blocked or mismatched. Leave empty (`;;P59`) to skip VIN Guard.
   - **`<PcmType>`** *(optional)*: Forces PCM type for this write (e.g. `P59` for custom OS `.bin`s).
   - **`ignore_checksums`** *(optional 5th segment)*: Temporarily disables checksum validation for **this write only** (auto-resets to `False` in `finally`).
 - **Examples:**
@@ -243,6 +243,11 @@ Reads a PCM stuck in boot loader / recovery mode (`ReadManager.RecoveryRead`). R
 Writes a PCM stuck in boot loader / recovery mode (`WriteManager.RecoveryWrite`). Requires an explicit `<PcmType>`.
 - **Request:** `recovery_write|path=<file_path>;<WriteType>;<PcmType>[;ignore_checksums]`
 - **Progress & Completion:** Same `status_write_entire|...` frames as `write_pcm`.
+
+#### `block_vin`
+Registers a VIN in `vinguard.txt` (located next to `PcmHammerCMD.exe`, one VIN per line; auto-created with `1MTPL00S00X000067` if missing) so any `write_pcm` carrying that `<BinVIN>` is blocked.
+- **Request:** `block_vin|<VIN>`
+- **Response:** `block_vin|True|<VIN>` or `block_vin|False|<error_detail>`
 
 #### `ping`, `cancel`, `shutdown`, `quit`
 - `ping` → `pong|<version>|<busy>`

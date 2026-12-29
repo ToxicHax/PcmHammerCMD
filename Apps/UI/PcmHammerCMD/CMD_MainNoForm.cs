@@ -87,6 +87,10 @@ namespace CMDVersion
         private readonly string command_desc_ping = "\n-> Returns pong|<version>|<busy>.";
         private readonly string command_desc_cancel = "\n-> Cancels the currently running read/write operation.";
         private readonly string command_desc_shutdown = "\n-> Stops the PcmHammerCMD server cleanly.";
+        private readonly string command_desc_blockvin = "<vin>\n-> Adds a VIN to vinguard.txt so writes containing that VIN are blocked.";
+
+        private const string DefaultBlockedVin = "1MTPL00S00X000067";
+        private string VinGuardFilePath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "vinguard.txt");
 
         public List<string> DeviceTypeList { get; private set; }
         public string? CURRENT_VALID_DEVICE { get; private set; }
@@ -131,6 +135,9 @@ namespace CMDVersion
             RegisterPipeCommand("ping", command_desc_ping, command_PingAsync);
             RegisterPipeCommand("cancel", command_desc_cancel, command_CancelAsync);
             RegisterPipeCommand("shutdown", command_desc_shutdown, command_ShutdownAsync);
+            RegisterPipeCommand("block_vin", command_desc_blockvin, command_BlockVinAsync);
+
+            EnsureVinGuardFileExists();
 
             DeviceTypeList = new List<string>();
             foreach (DeviceDescriptor descriptor in DeviceCatalog.OfferedDevices)
@@ -518,6 +525,85 @@ namespace CMDVersion
                 RequestServerShutdown();
             });
             return Task.FromResult("shutdown|True");
+        }
+
+        private void EnsureVinGuardFileExists()
+        {
+            try
+            {
+                if (!File.Exists(VinGuardFilePath))
+                {
+                    File.WriteAllText(VinGuardFilePath, DefaultBlockedVin + Environment.NewLine);
+                }
+            }
+            catch (Exception ex)
+            {
+                AddDebugMessage("Unable to create vinguard.txt: " + ex.Message);
+            }
+        }
+
+        private HashSet<string> LoadBlockedVins()
+        {
+            EnsureVinGuardFileExists();
+            var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                if (File.Exists(VinGuardFilePath))
+                {
+                    foreach (string rawLine in File.ReadAllLines(VinGuardFilePath))
+                    {
+                        string line = rawLine.Trim();
+                        if (!string.IsNullOrEmpty(line) && !line.StartsWith("#"))
+                        {
+                            blocked.Add(line);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AddDebugMessage("Unable to read vinguard.txt: " + ex.Message);
+            }
+
+            if (blocked.Count == 0)
+            {
+                blocked.Add(DefaultBlockedVin);
+            }
+
+            return blocked;
+        }
+
+        private Task<string> command_BlockVinAsync(string payload, StreamWriter? writer)
+        {
+            string vin = (payload ?? string.Empty).Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(vin))
+            {
+                string err = "block_vin requires a non-empty VIN.";
+                RecordOperationError(err);
+                return Task.FromResult($"block_vin|False|{err}");
+            }
+
+            try
+            {
+                var blocked = LoadBlockedVins();
+                if (!blocked.Contains(vin))
+                {
+                    File.AppendAllText(VinGuardFilePath, vin + Environment.NewLine);
+                    AddUserMessage($"[VIN-GUARD] Added blocked VIN to vinguard.txt: {vin}");
+                }
+                else
+                {
+                    AddUserMessage($"[VIN-GUARD] VIN already present in vinguard.txt: {vin}");
+                }
+
+                return Task.FromResult($"block_vin|True|{vin}");
+            }
+            catch (Exception ex)
+            {
+                RecordOperationError(ex.Message);
+                return Task.FromResult($"block_vin|False|{SanitizePipeField(ex.Message)}");
+            }
         }
 
         private Task<string> command_Set4xAsync(string payload, StreamWriter? writer)
@@ -992,12 +1078,12 @@ namespace CMDVersion
                 }
 
                 // ── VIN Guard ────────────────────────────────────────────────────
-                const string TempVin = "1MTPL00S00X000067";
                 if (!string.IsNullOrEmpty(binVin))
                 {
-                    if (binVin.Equals(TempVin, StringComparison.OrdinalIgnoreCase))
+                    var blockedVins = LoadBlockedVins();
+                    if (blockedVins.Contains(binVin))
                     {
-                        AddUserMessage("[VIN-GUARD] Blocked: BIN contains the template placeholder VIN.");
+                        AddUserMessage($"[VIN-GUARD] Blocked: BIN VIN ({binVin}) is listed in vinguard.txt.");
                         string ecuVinForPopup = "UNKNOWN";
                         try
                         {

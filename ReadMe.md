@@ -14,7 +14,7 @@
 - **Out-of-Band Control Pipe** — Separate `\\.\pipe\cmd_pcmhammer_control_pipe` stays responsive during active flashes for instant `ping`, `cancel`, and `shutdown`.
 - **Single-Instance & System Tray Icon** — Enforces one running server instance and stays accessible in the Windows system tray (**Show / Hide Console** & **Stop CMD PCM Hammer Server**) even when launched with `--hideconsole`.
 - **Custom OS / Forced PCM Type** — Override auto-detection (`--force-pcm P59`, `set_pcm_type|P59`, or per-command) for custom OS `.bin` files.
-- **VIN Guard** — Optional pre-flash safety check that blocks placeholder VINs and ECU VIN mismatches (`VIN_MISMATCH <ecuVin>`).
+- **VIN Guard (`vinguard.txt`)** — Pre-flash safety check against a customizable blocklist (`vinguard.txt` next to the `.exe`, auto-seeded with `1MTPL00S00X000067`) plus live ECU VIN mismatch protection (`VIN_MISMATCH <ecuVin>`).
 - **Offline File Validation & One-Shot Checksum Bypass** — Pre-validate `.bin`/`.phz` files offline via `validate_file`, with an explicit opt-in, auto-resetting bypass (`ignore_checksums` / `bypass_checksums_once`) for advanced users.
 - **Recovery Mode & Live Log Streaming** — Supports `recovery_read`, `recovery_write`, unified VPW+CAN `identify_pcm`, and optional real-time `log|...` streaming.
 
@@ -98,6 +98,7 @@ PcmHammerCMD.exe --dcat Serial --dtype "OBDX Pro" --dcom COM5
 | `set_force_write` | `True` \| `False` | Toggles `ForceWriteAllSectors`. |
 | `set_kernel_dir` | `<directory_path>` | Sets the kernel `.bin` directory at runtime. |
 | `set_log_stream` | `True` \| `False` | Enables real-time `log\|<timestamp>\|<msg>` frames over the pipe. |
+| `block_vin` | `<VIN>` | Adds a VIN to `vinguard.txt` so writes with that VIN are blocked. |
 | `get_last_error` | *(none)* | Returns the last recorded error detail. |
 | `quit` | *(none)* | Disconnects the client session (server stays alive). |
 
