@@ -811,13 +811,21 @@ namespace CMDVersion
                     ? NormalizeSerialPortName(parts[2])
                     : parts[2].Trim();
 
+                bool changed =
+                    !string.Equals(DEVICE_CAT, cat, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(DEVICE_TYPE, type, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(DEVICE_COM_PORT, port, StringComparison.OrdinalIgnoreCase);
+
                 DeviceConfiguration.Settings.J2534DeviceType = type;
                 DeviceConfiguration.Settings.SerialPortDeviceType = type;
                 DeviceConfiguration.Settings.SerialPort = port;
                 DeviceConfiguration.Settings.DeviceCategory = cat;
                 DeviceConfiguration.Save(this);
 
-                deviceConfigDirty = true;
+                if (changed || this.vehicle == null)
+                {
+                    deviceConfigDirty = true;
+                }
                 AddUserMessage($"Device set: {cat} / {type} / {port}");
                 success = true;
             }
