@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -780,6 +781,23 @@ namespace CMDVersion
                 : "status_device|False|" + GetEffectiveError("Unable to initialize device.");
         }
 
+        private static string NormalizeSerialPortName(string? port)
+        {
+            if (string.IsNullOrWhiteSpace(port))
+            {
+                return string.Empty;
+            }
+
+            string trimmed = port!.Trim();
+            var match = Regex.Match(trimmed, @"\b(COM\d+)\b", RegexOptions.IgnoreCase);
+            if (match.Success)
+            {
+                return match.Groups[1].Value.ToUpperInvariant();
+            }
+
+            return trimmed;
+        }
+
         public Task<string> command_SetCurrentDeviceAsync(string payload, StreamWriter? writer)
         {
             bool success = false;
@@ -788,7 +806,9 @@ namespace CMDVersion
             {
                 string cat = parts[0].Trim();
                 string type = parts[1].Trim();
-                string port = parts[2].Trim();
+                string port = cat == DeviceConstants.DeviceCategorySerial
+                    ? NormalizeSerialPortName(parts[2])
+                    : parts[2].Trim();
 
                 DeviceConfiguration.Settings.J2534DeviceType = type;
                 DeviceConfiguration.Settings.SerialPortDeviceType = type;
@@ -1634,7 +1654,7 @@ namespace CMDVersion
                 }
                 else if (o.deviceCom != null)
                 {
-                    DEVICE_COM_PORT = o.deviceCom;
+                    DEVICE_COM_PORT = NormalizeSerialPortName(o.deviceCom);
                     DeviceConfiguration.Settings.SerialPort = DEVICE_COM_PORT;
                     DeviceConfiguration.Save(this);
                     AddUserMessage("Set COM port to " + DEVICE_COM_PORT);
@@ -1738,6 +1758,17 @@ namespace CMDVersion
         protected async Task<bool> ResetDevice()
         {
             DisposeVehicle();
+
+            if (DEVICE_CAT == DeviceConstants.DeviceCategorySerial && !string.IsNullOrWhiteSpace(DEVICE_COM_PORT))
+            {
+                string normalizedPort = NormalizeSerialPortName(DEVICE_COM_PORT);
+                if (!string.Equals(normalizedPort, DEVICE_COM_PORT, StringComparison.Ordinal))
+                {
+                    DEVICE_COM_PORT = normalizedPort;
+                    DeviceConfiguration.Settings.SerialPort = normalizedPort;
+                    DeviceConfiguration.Save(this);
+                }
+            }
 
             AddUserMessage("Attempting to connect device... " + DEVICE_CAT + " -> " + DEVICE_TYPE);
 
