@@ -97,6 +97,7 @@ namespace CMDVersion
         public string? CURRENT_VALID_DEVICE { get; private set; }
 
         private Vehicle? vehicle;
+        private bool deviceConfigDirty = true;
         private CancellationTokenSource? cancellationTokenSource;
         private readonly CancellationTokenSource serverShutdownCts = new CancellationTokenSource();
         private CMD_ControlPipeServer? controlPipeServer;
@@ -816,6 +817,7 @@ namespace CMDVersion
                 DeviceConfiguration.Settings.DeviceCategory = cat;
                 DeviceConfiguration.Save(this);
 
+                deviceConfigDirty = true;
                 AddUserMessage($"Device set: {cat} / {type} / {port}");
                 success = true;
             }
@@ -888,7 +890,7 @@ namespace CMDVersion
             try
             {
                 ClearOperationError();
-                if (!await ResetDevice() || this.vehicle == null)
+                if (!await EnsureDeviceReadyAsync() || this.vehicle == null)
                 {
                     return "status_identify_pcm|False|" + GetEffectiveError("Device initialization failed.");
                 }
@@ -931,7 +933,7 @@ namespace CMDVersion
             {
                 ClearOperationError();
                 STATUS_PCM_PROPS = "";
-                if (!await ResetDevice() || this.vehicle == null)
+                if (!await EnsureDeviceReadyAsync() || this.vehicle == null)
                 {
                     return "status_read_properties|FAIL|" + GetEffectiveError("Device initialization failed.");
                 }
@@ -1092,7 +1094,7 @@ namespace CMDVersion
                 PATH_SAVE_PCM_IMAGE = path;
                 AddUserMessage("Writing to PCM from file path: " + path);
 
-                if (!await ResetDevice() || this.vehicle == null)
+                if (!await EnsureDeviceReadyAsync() || this.vehicle == null)
                 {
                     return "status_write_entire|completed_fail|" + GetEffectiveError("Device initialization failed.");
                 }
@@ -1208,7 +1210,7 @@ namespace CMDVersion
                     ignoreChecksums = true;
                 }
 
-                if (!await ResetDevice() || this.vehicle == null)
+                if (!await EnsureDeviceReadyAsync() || this.vehicle == null)
                 {
                     return "status_write_entire|completed_fail|" + GetEffectiveError("Device initialization failed.");
                 }
@@ -1319,7 +1321,7 @@ namespace CMDVersion
                 PATH_SAVE_PCM_IMAGE = path;
                 AddUserMessage("Setting PCM Image Save File Path: " + path);
 
-                if (!await ResetDevice() || this.vehicle == null)
+                if (!await EnsureDeviceReadyAsync() || this.vehicle == null)
                 {
                     return "status_read_entire|completed_fail|" + GetEffectiveError("Device initialization failed.");
                 }
@@ -1366,7 +1368,7 @@ namespace CMDVersion
                     return "status_read_entire|completed_fail|" + SanitizePipeField(err);
                 }
 
-                if (!await ResetDevice() || this.vehicle == null)
+                if (!await EnsureDeviceReadyAsync() || this.vehicle == null)
                 {
                     return "status_read_entire|completed_fail|" + GetEffectiveError("Device initialization failed.");
                 }
@@ -1755,9 +1757,29 @@ namespace CMDVersion
             }
         }
 
+        protected async Task<bool> EnsureDeviceReadyAsync()
+        {
+            if (this.vehicle != null && !deviceConfigDirty)
+            {
+                if (ENABLE_4X_OVERRIDE.HasValue)
+                {
+                    this.vehicle.Enable4xReadWrite = ENABLE_4X_OVERRIDE.Value;
+                }
+                return true;
+            }
+
+            return await ResetDevice();
+        }
+
         protected async Task<bool> ResetDevice()
         {
+            bool hadOpenVehicle = this.vehicle != null;
             DisposeVehicle();
+            if (hadOpenVehicle)
+            {
+                // Give Windows serial/USB drivers a moment to release the COM handle before reopening.
+                await Task.Delay(300);
+            }
 
             if (DEVICE_CAT == DeviceConstants.DeviceCategorySerial && !string.IsNullOrWhiteSpace(DEVICE_COM_PORT))
             {
@@ -1806,6 +1828,7 @@ namespace CMDVersion
                 return false;
             }
 
+            deviceConfigDirty = false;
             return true;
         }
 
@@ -1867,6 +1890,7 @@ namespace CMDVersion
 
         private void DisposeVehicle()
         {
+            deviceConfigDirty = true;
             if (this.vehicle != null)
             {
                 this.vehicle.Dispose();
